@@ -53,7 +53,7 @@ func TestCompatProviderExtensionsDedicatedUsers(t *testing.T) {
 	compatUsers(t)
 	runScenario(t, "auto", scenario{name: "provider", wantGO: true,
 		settings: map[string]any{"_source_user": compatSrcUser, "_target_user": compatDstUser},
-		schema: `DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO `+compatSrcUser+`', current_database()); END $$;
+		schema: `DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO ` + compatSrcUser + `', current_database()); END $$;
 			CREATE EXTENSION pg_buffercache; CREATE EXTENSION pg_stat_statements;
 			CREATE EXTENSION pgcrypto; CREATE EXTENSION citext; CREATE EXTENSION hstore; CREATE EXTENSION "uuid-ossp";
 			CREATE TABLE account(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), email citext UNIQUE, attrs hstore, token text DEFAULT encode(gen_random_bytes(8), 'hex'), legacy uuid DEFAULT uuid_generate_v4());
