@@ -190,6 +190,31 @@ func alive(pid int) bool {
 	return st != 'Z' && st != 'X'
 }
 
+// ProcTitle returns a process's title as ps shows it: the first word of its
+// command line, which an engine may rewrite to name each sub-process
+// (pgcopydb's "pgcopydb: clone"). Empty when the process is gone.
+func ProcTitle(pid int) string {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return ""
+	}
+	if i := strings.IndexByte(string(b), 0); i >= 0 {
+		b = b[:i]
+	}
+	return string(b)
+}
+
+// ProcTitles returns the titles of the live processes among pids.
+func ProcTitles(pids []int) []string {
+	var out []string
+	for _, p := range pids {
+		if t := ProcTitle(p); t != "" && alive(p) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func readProcs(path string) []int {
 	b, err := os.ReadFile(path)
 	if err != nil {

@@ -486,7 +486,9 @@ func (e *Engine) Cleanup(ctx context.Context, d engine.DatabaseSpec, opts engine
 		done = append(done, "dropped origin "+d.OriginName)
 	}
 	dst.Close(ctx)
-	if t, err := pg.Connect(ctx, d.TargetConn.WithDB(d.Target), 30*time.Second); err == nil {
+	if opts.KeepTarget {
+		// Nothing inside the target database is touched.
+	} else if t, err := pg.Connect(ctx, d.TargetConn.WithDB(d.Target), 30*time.Second); err == nil {
 		// D112: older builds restored the engine's publication on the target.
 		var had bool
 		if pg.QueryRow(ctx, t, `SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)`, d.SlotName).Scan(&had) == nil && had {
@@ -560,6 +562,25 @@ var (
 
 // Classify returns the failure class implied by one record. Slot loss is
 // decided by the log line, never by the exit code (PC10).
+// CopyProcessGone: clone --follow forks the copy ("pgcopydb: clone") before
+// the streaming sub-process ("pgcopydb: follow", which forks "pgcopydb:
+// follow receive" and the others), and the copy enables the apply in the
+// sentinel before it exits. A follow process without the clone process
+// means the copy ended: the caller tells a finished copy from a dead one by
+// the sentinel (D140).
+func (e *Engine) CopyProcessGone(titles []string) bool {
+	follow, clone := false, false
+	for _, t := range titles {
+		switch {
+		case t == "pgcopydb: clone":
+			clone = true
+		case strings.HasPrefix(t, "pgcopydb: follow"):
+			follow = true
+		}
+	}
+	return follow && !clone
+}
+
 func (e *Engine) Classify(r engine.LogRecord) string {
 	switch {
 	case cleanEnd.MatchString(r.Msg):

@@ -68,6 +68,9 @@ type TestHooks struct {
 	// CutoverReadErr, when it returns an error, makes the cutover's reads
 	// of its databases fail (a store that cannot be read).
 	CutoverReadErr func() error
+	// BeforeEngineStart runs just before a fresh (not resumed) engine start,
+	// with the run directory it will use.
+	BeforeEngineStart func(db Database, runDir string)
 }
 
 // Deps bundles constructor arguments.

@@ -118,6 +118,7 @@ func (s *Server) register() {
 	s.add("POST", "/api/v1/migrations/{id}/databases/{db}/stop", operator, "Stop one database", s.stopDB)
 	s.add("POST", "/api/v1/migrations/{id}/databases/{db}/resume", operator, "Resume one database", s.resumeDB)
 	s.add("POST", "/api/v1/migrations/{id}/databases/{db}/restart", operator, "Restart one database from zero", s.restartDB)
+	s.add("POST", "/api/v1/migrations/{id}/databases/{db}/exclude", operator, "Exclude one database from the migration (its target database is left as it is)", s.excludeDB)
 	s.add("GET", "/api/v1/migrations/{id}/databases/{db}", viewer, "One database with attempts and live detail", s.getDB)
 	s.add("GET", "/api/v1/migrations/{id}/cutover/readiness", viewer, "Cutover readiness gate", s.readiness)
 	s.add("POST", "/api/v1/migrations/{id}/cutover", operator, "Start the cutover", s.cutover)
@@ -1291,6 +1292,18 @@ func (s *Server) restartDB(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	d, err := s.Orch.RestartDatabase(r.Context(), actor(r), r.PathValue("id"), r.PathValue("db"), in.Confirm)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, d)
+}
+
+func (s *Server) excludeDB(w http.ResponseWriter, r *http.Request) error {
+	var in confirmBody
+	if err := decode(r, &in); err != nil {
+		return err
+	}
+	d, err := s.Orch.ExcludeDatabase(r.Context(), actor(r), r.PathValue("id"), r.PathValue("db"), in.Confirm)
 	if err != nil {
 		return err
 	}

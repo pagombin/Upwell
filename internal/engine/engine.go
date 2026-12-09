@@ -144,6 +144,14 @@ type Retargeter interface {
 	Retarget(ctx context.Context, d DatabaseSpec) (bool, error)
 }
 
+// CopyWatcher is implemented by an engine whose base copy runs in a process
+// of its own beside the processes that stream changes (R7.1, D140).
+type CopyWatcher interface {
+	// CopyProcessGone reports, from the titles of a unit's live processes,
+	// that streaming started and the copy process is no longer among them.
+	CopyProcessGone(titles []string) bool
+}
+
 // StopResult reports how a stop went.
 type StopResult struct {
 	Duration          time.Duration `json:"duration_ms"`
@@ -156,4 +164,7 @@ type StopResult struct {
 type CleanupOptions struct {
 	DropHeartbeat bool
 	RemoveWorkDir bool
+	// KeepTarget leaves the target database as it is: only the replication
+	// origin (a cluster-wide catalog) is dropped there (D143).
+	KeepTarget bool
 }

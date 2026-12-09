@@ -118,6 +118,16 @@ func ApplyPrivilegeScripts(user string, verNum int) (grant, revoke string) {
 	return grant, revoke
 }
 
+// OriginGrantSQL is the per-database part of the grant script on one line,
+// for a message about one database (D142).
+func OriginGrantSQL(user string) string {
+	var fns []string
+	for _, f := range originFuncs {
+		fns = append(fns, "pg_catalog."+f)
+	}
+	return "GRANT EXECUTE ON FUNCTION " + strings.Join(fns, ", ") + " TO " + pgx.Identifier{user}.Sanitize() + ";"
+}
+
 // ApplyPrivilegeRemediation explains who runs the grants, where, what they
 // allow, and how to take them back.
 func ApplyPrivilegeRemediation(user string, verNum int) string {

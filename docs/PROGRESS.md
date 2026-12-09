@@ -1,5 +1,14 @@
 # Upwell overnight build: progress
 
+## After the Anco migration: liveness, leftovers, origin grants, per-database independence (2026-12-09)
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Failure 14 / R7.1: the copy process died, the receiver kept running, the database stayed in Base copy | done (D140) | the unit's process titles: a `pgcopydb: follow` process without `pgcopydb: clone`, and the apply not enabled, fail the base copy; `TestCopyProcessDiedSilently` (before: still Base copy after 30 s; after: Restart required in 13 s), `TestCopyProcessGone`, `TestProcTitle` |
+| Failure 19 / R6.2: a restart picked up the previous run's files | done (D141) | `clearRunState` after Restart from zero, the automatic restart, Run again and Clean up, and before every fresh launch; roles dump removed by Run again and Clean up; `TestNothingLeftBehind` (before: engine.env, engine.log and the roles dump left after each of the three; after: nothing, and each new engine starts with no run directory, slot, publication or origin) |
+| Failure 16 / R6.2: the origin grants were lost when Restart from zero recreated the target database | done (D142) | the reset keeps a database whose catalog grants pg_catalog functions to ordinary roles (non-superuser migration user); the launch block gives the GRANT for that database; `TestRestartKeepsOriginGrants` (before: recreated from template0, launch failed; after: same oid, In sync), `TestRecreatedDatabaseWithoutGrantsFailsFast`; `TestRerunInPlace` now expects the database kept |
+| Failure 15 / R6.1: one failed database blocked the others | done (D143) | Exclude from this migration (API, database page button, typed name, audit); gate, cutover, verification, alerts, clean up and report use the included databases; Run again resets each database on its own; `TestExcludeFailedDatabase`, `TestRerunContinuesPastFailedReset`. Not done: per-database cutover and "cut over together" groups |
+
 ## Data safety after the base copy (Part 1 to 4 request, 2026-10-14), branch `claude/new-session-agkd2d`
 
 The request names `overnight-build-2`; that branch already exists, holds the earlier audit of 643e4c1 and is merged into `main`, and reusing it would need a force push, so this work continues on `claude/new-session-agkd2d`, which contains it. The audit document itself was not attached; its findings were fixed on `overnight-build-2` (sections below).
