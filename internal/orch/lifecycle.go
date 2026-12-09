@@ -1169,7 +1169,7 @@ func resetTargetDB(ctx context.Context, spec engine.DatabaseSpec) error {
 	if err != nil {
 		return err
 	}
-	srcRels, err := pg.QueryStrings(ctx, src, `SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','v','m','S','f') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'`)
+	srcRels, err := pgpack.MigratedRelations(ctx, src, false)
 	src.Close(ctx)
 	if err != nil {
 		return fmt.Errorf("listing the source's relations: %w", err)
@@ -1196,7 +1196,7 @@ func resetTargetDB(ctx context.Context, spec engine.DatabaseSpec) error {
 		return err
 	}
 	// relkind first, so each object is dropped with the right command.
-	dstRels, err := pg.QueryStrings(ctx, dst, `SELECT c.relkind::text||' '||format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.relkind IN ('r','p','v','m','S','f') AND NOT c.relispartition AND n.nspname NOT IN ('pg_catalog','information_schema','upwell') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'`)
+	dstRels, err := pgpack.MigratedRelations(ctx, dst, true)
 	if err != nil {
 		dst.Close(ctx)
 		return fmt.Errorf("listing the target's relations: %w", err)
