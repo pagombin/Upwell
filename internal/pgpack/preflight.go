@@ -262,6 +262,24 @@ func (r *Runner) clientVersionCheck() {
 	t := time.Now()
 	srcMajor := r.srcVer / 10000
 	ev := map[string]any{"source_major": srcMajor, "target_major": r.dstVer / 10000}
+	// Without a configured directory the engine uses the source's own
+	// client version (D120): check that one.
+	if r.Env.PgBinDir == "" {
+		dir, maj, found := ClientDirFor(srcMajor)
+		ev["client_dir"], ev["client_major"] = dir, maj
+		dstMajor := r.dstVer / 10000
+		switch {
+		case !found:
+			r.emit("client_version", "", "", check.Blocker, true, fmt.Sprintf("No PostgreSQL client for version %d or newer is installed on this droplet.", srcMajor),
+				"Run install.sh again; it installs every supported PostgreSQL client version.", ev, t)
+		case dstMajor > 0 && maj > dstMajor:
+			r.emit("client_version", "", "", check.Blocker, true, fmt.Sprintf("The source runs PostgreSQL %d and the target %d, but the nearest client installed is %d: its schema restore writes settings PostgreSQL %d refuses (for example transaction_timeout).", srcMajor, dstMajor, maj, dstMajor),
+				fmt.Sprintf("Run install.sh again; it installs the PostgreSQL %d client alongside the others.", srcMajor), ev, t)
+		default:
+			ok(r, "client_version", "", "", fmt.Sprintf("The engine uses the PostgreSQL %d client tools for this PostgreSQL %d source (%s).", maj, srcMajor, dir), ev, t)
+		}
+		return
+	}
 	low := []string{}
 	for _, tool := range []string{"pg_dump", "pg_restore"} {
 		maj, out, err := toolMajor(r.bin(tool))

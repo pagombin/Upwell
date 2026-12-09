@@ -733,3 +733,15 @@ Tests:
 - `TestFreshStartReadsTheNewLogFromTheStart` (unit): a log rewritten in place, larger than the old position, with errors at the top. Before: no error read. After: the root cause names the failed GRANT.
 - `TestExtensionInPgCatalog`: pg_trgm installed in pg_catalog on the source. Before: the customer's error. After: created.
 
+## D120. The engine uses the source's own PostgreSQL client version
+The installer put the newest PostgreSQL client (18) first on the PATH, and the engine took psql, pg_dump and pg_restore from there. Clients 17 and later write `SET transaction_timeout` into the schema restore, which a PostgreSQL 16 target refuses, so every migration into a version 16 target failed before copying anything. Reinstalling put client 18 back each time (bundle mvj4bs-20261209: "unrecognized configuration parameter transaction_timeout").
+
+The installer now installs every supported client version, 14 to 18, side by side (PGDG puts each in /usr/lib/postgresql/N/bin). A version apt cannot offer is reported, not fatal. At each launch Upwell points the engine at the client of the source's own major version (`PG_CONFIG` and the PATH in the engine's environment), else the oldest newer one installed. A dump made by the source's own version restores into a target of that version or newer, which preflight already requires. A configured `pg_bin_dir` still wins, and the engine now honours it as well (before, only preflight read it). Preflight's `client_version` check looks at that same client: it blocks when none is installed, or when the nearest one is newer than the target.
+
+Tests:
+- `TestClientDirFor` (unit): exact version, nearest newer, incomplete directories skipped, none.
+- `TestEngineUsesSourceClientVersion`: with a version 16 source, the engine ran /usr/bin/pg_dump before and /usr/lib/postgresql/16/bin/pg_dump after.
+- `install.sh --check` on Ubuntu 24.04 with only client 16 plans the missing 18, 17, 15 and 14.
+
+Not reproduced here: the transaction_timeout failure itself. It needs client 18 installed beside a version 16 target, and the development container's package lists could not be refreshed.
+

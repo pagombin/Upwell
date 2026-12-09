@@ -53,6 +53,10 @@ type DatabaseSpec struct {
 	// management extension, D76). Written to the run directory's filters
 	// file at the start, and reused from it on resume.
 	ExcludeSchemas []string
+	// ClientBinDir holds the PostgreSQL client tools the engine runs
+	// (pg_dump, pg_restore, psql): the source's own major version (D120).
+	// Empty: whichever are first on the PATH.
+	ClientBinDir string
 	ExtraArgs      []string // test hook only; never set from the API
 }
 

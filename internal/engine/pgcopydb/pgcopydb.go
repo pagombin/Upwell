@@ -177,6 +177,14 @@ func (e *Engine) Plan(d engine.DatabaseSpec, resume bool) (engine.RunPlan, error
 		// Patch 0009: the engine's own publication is not restored on the target.
 		env["PGCOPYDB_SKIP_PUBLICATION"] = d.SlotName
 	}
+	// D120: pgcopydb takes psql, pg_dump and pg_restore from PG_CONFIG's
+	// directory, else from the first psql on the PATH.
+	if d.ClientBinDir != "" {
+		if _, err := os.Stat(filepath.Join(d.ClientBinDir, "pg_config")); err == nil {
+			env["PG_CONFIG"] = filepath.Join(d.ClientBinDir, "pg_config")
+		}
+		env["PATH"] = d.ClientBinDir + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	}
 	// No PGOPTIONS: a pooler such as PgBouncer refuses startup options, and
 	// pgcopydb already sets synchronous_commit, maintenance_work_mem and the
 	// timeouts with SET in its own sessions (copydb.c dstSettings).
