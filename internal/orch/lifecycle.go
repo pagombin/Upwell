@@ -625,7 +625,40 @@ func (o *Orchestrator) dbSpec(ctx context.Context, m Migration, d Database) (eng
 	if o.testHooks.ExtraEngineArgs != nil {
 		spec.ExtraArgs = o.testHooks.ExtraEngineArgs(d.SourceName)
 	}
+	spec.ClientBinDir = o.clientBinDir(ctx, src.WithDB(d.SourceName))
+	// D121: grants a platform changed on extension objects are left out of
+	// the restore and applied after the copy, where the target allows.
+	if c, err := pg.Connect(ctx, src.WithDB(d.SourceName), 30*time.Second); err == nil {
+		if acls, err := pgpack.ExtensionACLsOf(ctx, c); err == nil {
+			for _, n := range acls.SkipNames {
+				spec.SkipItems = append(spec.SkipItems, "name "+n)
+			}
+		} else {
+			o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "reading the grants on extension objects: %v", err)
+		}
+		c.Close(ctx)
+	}
 	return spec, nil
+}
+
+// clientBinDir is the configured pg_bin_dir, else the client tools of the
+// source's own major version (D120). Empty when neither can be found: the
+// engine then uses the PATH, and preflight has already said so.
+func (o *Orchestrator) clientBinDir(ctx context.Context, src pg.Conn) string {
+	if o.cfg.Engine.PgBinDir != "" {
+		return o.cfg.Engine.PgBinDir
+	}
+	c, err := pg.Connect(ctx, src, 30*time.Second)
+	if err != nil {
+		return ""
+	}
+	defer c.Close(ctx)
+	var ver int
+	if pg.QueryRow(ctx, c, `SELECT current_setting('server_version_num')::int`).Scan(&ver) != nil {
+		return ""
+	}
+	dir, _, _ := pgpack.ClientDirFor(ver / 10000)
+	return dir
 }
 
 func (o *Orchestrator) mustIncluded(ctx context.Context, migID string) []Database {

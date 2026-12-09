@@ -53,7 +53,14 @@ type DatabaseSpec struct {
 	// management extension, D76). Written to the run directory's filters
 	// file at the start, and reused from it on resume.
 	ExcludeSchemas []string
-	ExtraArgs      []string // test hook only; never set from the API
+	// ClientBinDir holds the PostgreSQL client tools the engine runs
+	// (pg_dump, pg_restore, psql): the source's own major version (D120).
+	// Empty: whichever are first on the PATH.
+	ClientBinDir string
+	// SkipItems are restore entries the engine leaves out (patch 0015):
+	// "oid <catalog> <object>" or "name <restore list name>" (D121).
+	SkipItems []string
+	ExtraArgs []string // test hook only; never set from the API
 }
 
 // RunPlan is the exact command for one database: what the dry run shows.
