@@ -726,7 +726,10 @@ The engine log reader keeps its position in each log, and starts over when the f
 
 defaultdb failed with `unacceptable schema name "pg_catalog"`: before creating an extension on the target, Upwell ran `CREATE SCHEMA IF NOT EXISTS` for its schema, and PostgreSQL refuses any pg_ name even with IF NOT EXISTS. pg_cron lives in pg_catalog on DigitalOcean. The schema is now created only when it does not exist, so the extension's own CREATE EXTENSION runs and reports its own outcome.
 
+Restart from zero then failed before it began: `cannot drop view pg_buffercache because extension pg_buffercache requires it`. It empties the target by dropping each relation that also exists on the source, and an extension's own objects exist on both. Objects that belong to an extension are now left out of both lists (`pgpack.MigratedRelations`); the extension owns them.
+
 Tests:
+- `TestRestartCleanupSkipsExtensionObjects`: pg_buffercache's view is not listed, the database's tables are (the old query listed the view).
 - `TestFreshStartReadsTheNewLogFromTheStart` (unit): a log rewritten in place, larger than the old position, with errors at the top. Before: no error read. After: the root cause names the failed GRANT.
 - `TestExtensionInPgCatalog`: pg_trgm installed in pg_catalog on the source. Before: the customer's error. After: created.
 

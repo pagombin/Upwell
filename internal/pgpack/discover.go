@@ -531,3 +531,20 @@ func ensureSchema(ctx context.Context, c *pgx.Conn, schema string) error {
 	_, err := c.Exec(ctx, "CREATE SCHEMA "+pg.QuoteIdent(schema))
 	return err
 }
+
+// MigratedRelations lists the relations a migration copies, as schema.name
+// (with target, as "relkind schema.name", top-level only and without the
+// upwell schema), for Restart from zero's cleanup. Objects that belong to an
+// extension are left out: the extension owns them, and dropping one is
+// refused ("cannot drop view pg_buffercache because extension pg_buffercache
+// requires it", D119).
+func MigratedRelations(ctx context.Context, c *pgx.Conn, target bool) ([]string, error) {
+	sel, where := `format('%I.%I', n.nspname, c.relname)`, ``
+	if target {
+		sel, where = `c.relkind::text||' '||format('%I.%I', n.nspname, c.relname)`, ` AND NOT c.relispartition AND n.nspname <> 'upwell'`
+	}
+	return pg.QueryStrings(ctx, c, `SELECT `+sel+` FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+		WHERE c.relkind IN ('r','p','v','m','S','f') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'`+where+`
+		AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')`)
+}
+
