@@ -157,12 +157,16 @@ fi
 # ---------- PostgreSQL clients (newest major from PGDG)
 
 PG_CLIENT_MIN=17
+# has_candidate: apt can install package $1. Not "apt-cache policy | grep -q":
+# under pipefail, grep -q exits at its match and apt-cache, still writing the
+# version table, dies of SIGPIPE, so the check failed with the package there.
+has_candidate() { local out; out=$(apt-cache policy "$1" 2>/dev/null) || return 1; [[ $out =~ Candidate:\ [0-9] ]]; }
 client_major() { for v in 18 17 16 15 14; do dpkg-query -W -f='${Status}' "postgresql-client-$v" 2>/dev/null | grep -q "install ok installed" && { echo "$v"; return; }; done; }
 have=$(client_major || true)
 if [[ -n $have && $have -ge $PG_CLIENT_MIN ]]; then say "postgresql client" "unchanged ($have)"
 elif check; then would "postgresql client" "add the PGDG repository and install the newest client (found ${have:-none}, need $PG_CLIENT_MIN or newer)"
 else
-  if ! apt-cache policy "postgresql-client-$PG_CLIENT_MIN" 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+  if ! has_candidate "postgresql-client-$PG_CLIENT_MIN"; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-common >>"$LOGFILE" 2>&1 || fail "installing postgresql-common failed"
     # -y answers its prompt. Not "yes | ...": under pipefail, yes is killed by
     # SIGPIPE once the script exits, and the line failed after the
@@ -171,12 +175,12 @@ else
   fi
   old=$have; have=""
   for v in 18 17; do
-    if apt-cache policy "postgresql-client-$v" 2>/dev/null | grep -q 'Candidate: [0-9]'; then
+    if has_candidate "postgresql-client-$v"; then
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "postgresql-client-$v" >>"$LOGFILE" 2>&1 || fail "installing postgresql-client-$v failed"
       have=$v; break
     fi
   done
-  [[ -n $have ]] || fail "no PostgreSQL client $PG_CLIENT_MIN or newer is available (found ${old:-none})"
+  [[ -n $have ]] || fail "no PostgreSQL client $PG_CLIENT_MIN or newer is available (found ${old:-none}); apt-cache policy postgresql-client-18 shows what apt sees"
   say "postgresql client" "installed $have${old:+ (was $old)}"; CHANGED=1
 fi
 

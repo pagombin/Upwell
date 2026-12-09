@@ -261,3 +261,18 @@ func (t *tailers) read(tl *tailer) {
 	}
 	t.o.st.DB.Exec(`INSERT INTO log_offsets(file,inode,offset) VALUES (?,?,?) ON CONFLICT(file) DO UPDATE SET inode=excluded.inode, offset=excluded.offset`, tl.file, int64(tl.inode), tl.offset)
 }
+
+// forgetRunLog drops the read position in a database's engine log when a
+// fresh start replaces its run directory (D119). The reader takes a smaller
+// file or a new inode as a new log, but a new engine.log can reuse the old
+// one's inode and grow past the old position before the next read: the
+// reader then skipped its first lines, where a failed base copy's errors
+// are.
+func (o *Orchestrator) forgetRunLog(migration, db, file string) {
+	o.tails.mu.Lock()
+	if tl, ok := o.tails.m[key(migration, db)]; ok && tl.file == file {
+		delete(o.tails.m, key(migration, db))
+	}
+	o.tails.mu.Unlock()
+	o.st.DB.Exec(`DELETE FROM log_offsets WHERE file=?`, file)
+}

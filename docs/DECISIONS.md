@@ -716,3 +716,17 @@ With a dedicated migration user on the source (LOGIN REPLICATION and pg_read_all
 
 Test: `TestDiscoverWithUnreachableDatabase`: a database with CONNECT revoked from PUBLIC and a user like the customer's. Before: no error and no databases. After: the migrated database listed and ticked with its size, the other skipped with the reason.
 
+## D118. The installer's package check could miss an available client
+Two new droplets stopped with "no PostgreSQL client 17 or newer is available" right after the PostgreSQL apt repository was added, which carries clients 17 and 18. The check was `apt-cache policy … | grep -q 'Candidate: [0-9]'` under `pipefail`: `grep -q` exits at its match, and if `apt-cache` is still writing its version table it dies of SIGPIPE (exit 141) and the check fails with the package available. That failure mode is shown in a shell (`seq … | grep -q` returns 141 under pipefail); whether it is what hit the droplets is not confirmed, since reproducing against apt.postgresql.org was not possible from the development sandbox. The check now captures `apt-cache policy`'s output and matches it in the shell (`has_candidate`), and the failure message names the command that shows what apt sees.
+
+## D119. A failed base copy after Run again went unnoticed; an extension in pg_catalog failed its database
+Bundle mvj4bs-20261209: after Run again, bluebarrydb's engine failed its schema restore two seconds in (a GRANT on an extension function the target user may not grant), its copy process ended and its receive process kept streaming. The database stayed in Base copy with nothing moving and an estimate that went from 200 days to "measuring". The same failure had been caught and reported on the run before.
+
+The engine log reader keeps its position in each log, and starts over when the file shrinks or its inode changes. Run again and Restart from zero delete the run directory, and the new engine.log can reuse the old file's inode, as ext4 commonly does right after a delete. When it has grown past the old position by the next read, the reader skipped its first lines, which is where a failed restore's errors are. A fresh start now forgets the reader's position and saved offset for that log (`forgetRunLog`).
+
+defaultdb failed with `unacceptable schema name "pg_catalog"`: before creating an extension on the target, Upwell ran `CREATE SCHEMA IF NOT EXISTS` for its schema, and PostgreSQL refuses any pg_ name even with IF NOT EXISTS. pg_cron lives in pg_catalog on DigitalOcean. The schema is now created only when it does not exist, so the extension's own CREATE EXTENSION runs and reports its own outcome.
+
+Tests:
+- `TestFreshStartReadsTheNewLogFromTheStart` (unit): a log rewritten in place, larger than the old position, with errors at the top. Before: no error read. After: the root cause names the failed GRANT.
+- `TestExtensionInPgCatalog`: pg_trgm installed in pg_catalog on the source. Before: the customer's error. After: created.
+

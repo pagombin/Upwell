@@ -505,7 +505,7 @@ func EnsureExtensions(ctx context.Context, src, dst pg.Conn) (Extensions, error)
 		return res, &ErrExtensionsUnavailable{Names: unavailable}
 	}
 	for _, x := range create {
-		if _, err := dc.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+pg.QuoteIdent(x.schema)); err != nil {
+		if err := ensureSchema(ctx, dc, x.schema); err != nil {
 			return res, fmt.Errorf("creating schema %s for extension %s on the target: %w", x.schema, x.name, err)
 		}
 		if _, err := dc.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS "+pg.QuoteIdent(x.name)+" SCHEMA "+pg.QuoteIdent(x.schema)); err != nil {
@@ -514,4 +514,20 @@ func EnsureExtensions(ctx context.Context, src, dst pg.Conn) (Extensions, error)
 		res.Created = append(res.Created, x.name)
 	}
 	return res, nil
+}
+
+// ensureSchema creates schema on the target unless it exists. CREATE SCHEMA
+// IF NOT EXISTS still refuses a name starting with pg_, so an extension that
+// lives in pg_catalog (pg_cron on DigitalOcean) failed the database before
+// its own CREATE EXTENSION could run (D119).
+func ensureSchema(ctx context.Context, c *pgx.Conn, schema string) error {
+	var exists bool
+	if err := pg.QueryRow(ctx, c, `SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)`, schema).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	_, err := c.Exec(ctx, "CREATE SCHEMA "+pg.QuoteIdent(schema))
+	return err
 }
