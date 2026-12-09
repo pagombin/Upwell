@@ -1200,11 +1200,14 @@ func (o *Orchestrator) Verification(ctx context.Context, id string) (string, []V
 	for rows.Next() {
 		var r VerificationRow
 		var detail string
-		rows.Scan(&r.Database, &r.CheckID, &r.Result, &r.Title, &detail, &r.TS)
+		if err := rows.Scan(&r.Database, &r.CheckID, &r.Result, &r.Title, &detail, &r.TS); err != nil {
+			return run, nil, err
+		}
 		r.Detail = json.RawMessage(detail)
 		out = append(out, r)
 	}
-	return run, out, nil
+	// D117: an error while reading must not shorten the results silently.
+	return run, out, rows.Err()
 }
 
 var _ = engine.FailNone
