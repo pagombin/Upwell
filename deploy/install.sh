@@ -164,7 +164,10 @@ elif check; then would "postgresql client" "add the PGDG repository and install 
 else
   if ! apt-cache policy "postgresql-client-$PG_CLIENT_MIN" 2>/dev/null | grep -q 'Candidate: [0-9]'; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-common >>"$LOGFILE" 2>&1 || fail "installing postgresql-common failed"
-    yes | /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >>"$LOGFILE" 2>&1 || fail "could not add the PGDG apt repository"
+    # -y answers its prompt. Not "yes | ...": under pipefail, yes is killed by
+    # SIGPIPE once the script exits, and the line failed after the
+    # repository had been added.
+    /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y </dev/null >>"$LOGFILE" 2>&1 || fail "could not add the PGDG apt repository"
   fi
   old=$have; have=""
   for v in 18 17; do
@@ -319,7 +322,7 @@ else
       arch=$(dpkg --print-architecture)
       file="go$GO_VERSION.linux-$arch.tar.gz"
       # The checksum comes from go.dev's release list over TLS.
-      sum=$(curl -fsSL "https://go.dev/dl/?mode=json&include=all" | jq -r --arg f "$file" '.[].files[] | select(.filename==$f) | .sha256' | head -1)
+      sum=$(curl -fsSL "https://go.dev/dl/?mode=json&include=all" | jq -r --arg f "$file" '.[].files[] | select(.filename==$f) | .sha256' | sed -n 1p)
       [[ -n $sum ]] || fail "could not read the checksum for $file from go.dev"
       curl -fsSL -o /tmp/go.tgz "https://go.dev/dl/$file" || fail "downloading Go failed"
       echo "$sum  /tmp/go.tgz" | sha256sum -c --quiet - || fail "the Go download does not match its checksum"

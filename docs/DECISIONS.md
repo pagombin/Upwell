@@ -708,3 +708,6 @@ Tests:
 - `TestPreflightTargetOriginsFull`: the target's origins filled; preflight blocks, and passes once they are freed.
 - `TestBacklogGrowing` (unit): a steady sawtooth stays quiet; real growth fires; hysteresis; too few readings; growth under a tenth of a large backlog.
 
+## D116. The installer failed after adding the PostgreSQL repository
+On a droplet without the PostgreSQL apt repository, `install.sh` stopped with "could not add the PGDG apt repository" although its log showed the repository added and `apt-get update` reaching it. The installer runs with `set -o pipefail` and called `yes | apt.postgresql.org.sh -y`: once the script exits, `yes` is killed by SIGPIPE (exit 141), so the line failed every time. Earlier droplets already had the repository and skipped the step. The script now runs with `-y` alone and standard input from /dev/null. Reproduced on Ubuntu 24.04 with the real script: the old line exits 141 with the repository added; the new line succeeds. The Go download's `jq … | head -1` is now `sed -n 1p` for the same reason (a second match would have killed jq).
+
