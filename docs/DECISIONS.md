@@ -751,3 +751,12 @@ The conflict check listed every relation in both databases by name, so pg_buffer
 `dst_conflicts` and `dst_extra_objects` now leave out every relation with a `pg_depend` row of type `e`, on both sides, as Restart from zero already does (D119). The extensions check reads what the target database already has installed and says that a source extension installed there is satisfied (`installed_on_target` in the evidence); it was never a blocker, but nothing said so. A user table on both sides is still a conflict.
 
 Test: `TestPreflightIgnoresExtensionMembers`: pg_buffercache on both sides, pg_stat_statements on the target only, and a user table on both. Before: `dst_conflicts` listed public.pg_buffercache, `dst_extra_objects` warned about pg_stat_statements and pg_stat_statements_info, and the extensions check did not mention the installed extension. After: only public.clash conflicts, no extra objects, and pg_buffercache is reported as already installed.
+
+## D132. The apply-rate check compares rows written, not commits (Anco failure 7, R1.3)
+On the Anco source the apply-rate warning compared 97.3 commits a second with about 5 transactions a second applied. The commits came from `pg_stat_database.xact_commit`, which counts read-only transactions, and those cost the apply nothing, so the warning overstated the load.
+
+Preflight now reads each migrated database's `pg_stat_user_tables` (`n_tup_ins + n_tup_upd + n_tup_del`) at both ends of the sampling window, on one connection per database, and compares the rows changed a second with `assumed_apply_tps`. That setting is measured with single-row transactions, so the comparison assumes the worst case, one row per transaction, and the message says so, along with the commits a second (read-only ones included) and the cluster's WAL bytes a second for context. The check is now titled "Write rate within the engine's apply rate". The queries belong to the throughput sample, as the commit counts did: if any fails, every check fed by the sample says it could not check.
+
+Not done here: R1.3's benchmark of the apply from the runner to the target, and blocking (accept-risk) below 1.5 times the peak write rate. The existing "Measure apply rate" calibration is the benchmark for now.
+
+Test: `TestPreflightWriteRateFromRowChanges`: one database running about 390 read-only transactions a second, one writing about 36 rows a second in 18 transactions. Before: both warned on their commit rate. After: the read-only database passes (0 rows a second) and the busy one warns on its 36 rows a second.

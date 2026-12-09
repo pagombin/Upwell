@@ -92,7 +92,7 @@ var Catalog = []check.Definition{
 	cd("primary", check.ScopeClusters, "Both endpoints are primaries", "hard"),
 	cd("connections", check.ScopeClusters, "Free connections", "acceptable"),
 	cd("throughput_sample", check.ScopeClusters, "Throughput estimate", "info"),
-	cd("apply_rate", check.ScopeDatabase, "Commit rate within the engine's apply rate", "warning"),
+	cd("apply_rate", check.ScopeDatabase, "Write rate within the engine's apply rate", "warning"),
 	cd("cdc_throughput", check.ScopeClusters, "Source WAL rate against receive throughput", "warning"),
 	cd("wal_level", check.ScopeSource, "Logical decoding enabled", "hard"),
 	cd("repl_slots", check.ScopeSource, "Free replication slots", "hard"),
@@ -1287,7 +1287,8 @@ func (r *Runner) samplingChecks(ctx context.Context) {
 	// check that depends on it says it could not check.
 	sample := r.probe(ctx, "throughput_sample", "", "")
 	var a, b string
-	// Commit rate per database, sampled over the same window (F11: the engine
+	// Commit rate per database, sampled over the same window; shown beside the
+	// row changes the apply_rate check compares (F11: the engine
 	// applies a limited number of transactions a second).
 	commits := func() map[string]int64 {
 		out := map[string]int64{}
@@ -1306,7 +1307,34 @@ func (r *Runner) samplingChecks(ctx context.Context) {
 		sample.fail(rows.Err())
 		return out
 	}
-	c0 := commits()
+	// Rows inserted, updated and deleted per database (D132, Anco failure
+	// 7): xact_commit counts read-only transactions too, and the Anco source
+	// committed 97 a second while writing a few. pg_stat_user_tables is per
+	// database, so each needs its own connection.
+	conns := map[string]*pgx.Conn{}
+	defer func() {
+		for _, c := range conns {
+			c.Close(ctx)
+		}
+	}()
+	for _, d := range e.Databases {
+		c, err := pg.Connect(ctx, e.Source.WithDB(d.Source), 30*time.Second)
+		if err != nil {
+			sample.fail(err)
+			continue
+		}
+		conns[d.Source] = c
+	}
+	rowChanges := func() map[string]int64 {
+		out := map[string]int64{}
+		for name, c := range conns {
+			var n int64
+			sample.row(c, `SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint FROM pg_stat_user_tables`).Scan(&n)
+			out[name] = n
+		}
+		return out
+	}
+	c0, w0 := commits(), rowChanges()
 	sample.row(r.src, `SELECT pg_current_wal_lsn()::text`).Scan(&a)
 	select {
 	case <-ctx.Done():
@@ -1314,7 +1342,7 @@ func (r *Runner) samplingChecks(ctx context.Context) {
 	case <-time.After(time.Duration(secs) * time.Second):
 	}
 	sample.row(r.src, `SELECT pg_current_wal_lsn()::text`).Scan(&b)
-	c1 := commits()
+	c1, w1 := commits(), rowChanges()
 	r.walRateBps = float64(pg.LSNDiff(b, a)) / float64(secs)
 	mibs := e.Settings.Float("assumed_throughput_mibs")
 	if mibs <= 0 {
@@ -1333,7 +1361,11 @@ func (r *Runner) samplingChecks(ctx context.Context) {
 	} else {
 		p.ok(fmt.Sprintf("The source writes %s of WAL per second, well within the assumed rate.", humanBytes(r.walRateBps)), ev)
 	}
-	// Transactions per second per database against the engine's apply rate.
+	// Rows changed per second per database against the engine's apply rate.
+	// assumed_apply_tps is measured with single-row transactions, so one row
+	// a transaction is the worst case: transactions that change several rows
+	// apply more rows a second. Read-only transactions cost the apply
+	// nothing and are no longer counted (D132).
 	applyTPS := e.Settings.Float("assumed_apply_tps")
 	if applyTPS <= 0 {
 		applyTPS = 5
@@ -1341,14 +1373,16 @@ func (r *Runner) samplingChecks(ctx context.Context) {
 	for _, d := range e.Databases {
 		p := r.probe(ctx, "apply_rate", "", d.Source)
 		p.fail(sample.err)
-		// Upwell's own sampling connections commit too; one a second is noise.
+		rows := float64(w1[d.Source]-w0[d.Source]) / float64(secs)
 		tps := float64(c1[d.Source]-c0[d.Source]) / float64(secs)
-		dev := map[string]any{"_commits_per_s": tps, "assumed_apply_tps": applyTPS, "_sample_seconds": secs}
-		if tps > applyTPS*0.8 {
-			p.emit(check.Warning, false, fmt.Sprintf("This database commits %.1f transactions a second; pgcopydb 0.18 applied about %.0f a second in testing, so the target could fall further and further behind.", tps, applyTPS),
-				"Measure on this droplet with a test migration first (the In sync state and the cutover lag gate show whether it keeps up), or migrate during a quieter period.", dev)
+		dev := map[string]any{"_row_changes_per_s": rows, "_commits_per_s": tps, "_wal_rate_bytes_per_s": r.walRateBps, "assumed_apply_tps": applyTPS, "_sample_seconds": secs}
+		measured := fmt.Sprintf("Over a %d s sample this database inserted, updated or deleted %.1f rows a second (pg_stat_user_tables; it committed %.1f transactions a second, read-only ones included, which the engine does not apply), and the source cluster wrote %s of WAL a second.",
+			secs, rows, tps, humanBytes(r.walRateBps))
+		if rows > applyTPS*0.8 {
+			p.emit(check.Warning, false, measured+fmt.Sprintf(" The engine is assumed to apply %.0f single-row transactions a second (assumed_apply_tps): if each row change is its own transaction, the target could fall further and further behind; transactions that change several rows apply faster.", applyTPS),
+				"Measure the engine's apply rate on this droplet (Preflight, Measure apply rate) and calibrate assumed_apply_tps, or migrate during a quieter period; the In sync state and the cutover lag gate show whether it keeps up.", dev)
 		} else {
-			p.ok(fmt.Sprintf("This database commits %.1f transactions a second, within the assumed apply rate of %.0f.", tps, applyTPS), dev)
+			p.ok(measured+fmt.Sprintf(" That is within the assumed apply rate of %.0f single-row transactions a second, even with one row a transaction.", applyTPS), dev)
 		}
 	}
 	p = r.probe(ctx, "slot_wal_cap", "", "")
