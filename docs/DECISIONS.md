@@ -745,3 +745,14 @@ Tests:
 
 Not reproduced here: the transaction_timeout failure itself. It needs client 18 installed beside a version 16 target, and the development container's package lists could not be refreshed.
 
+## D121. Grants a platform set on extension objects no longer fail the schema restore
+Bundle mvj4bs-20261209: with a dedicated target user, the schema restore failed on `GRANT ALL ON FUNCTION public.pg_buffercache_pages() TO doadmin_group WITH GRANT OPTION`. DigitalOcean installs pg_buffercache and pg_stat_statements as a superuser and grants their objects to its own group. pg_dump writes an ACL entry for an extension's object whenever its grants differ from what the extension installed (pg_init_privs). On the target, the extension's objects belong to the platform's superuser, so a migration user who is not that superuser may not grant on them, and pg_restore stopped the whole copy.
+
+Upwell now reads those grants from the source at each launch (`pgpack.ExtensionACLsOf`: extension members whose ACL differs from pg_init_privs). It hands their restore-list names to the engine, which leaves them out (patch 0015, `PGCOPYDB_SKIP_ITEMS_FILE`, every entry logged). When the base copy finishes, Upwell runs the same GRANT statements on the target as the migration user. Those the target refuses are listed in one warning event, with the SQL for the platform to run if the applications need them. As the target's admin the grants apply, and the result is the same as before.
+
+The skip file also serves the object selection planned next (D122).
+
+Tests:
+- `TestCompatProviderExtensionsDedicatedUsers`, the customer's setup: pg_buffercache and pg_stat_statements installed the platform's way (spikes/env/provider-extensions.sh marks them trusted, so their objects belong to the bootstrap superuser), DigitalOcean's grants WITH GRANT OPTION, pgcrypto, citext, hstore and uuid-ossp in real columns, dedicated users on both sides (source LOGIN REPLICATION with pg_read_all_data; target LOGIN CREATEDB CREATEROLE with the grant script), streaming writes and a cutover. upwell.12: the base copy failed with the customer's error. upwell.13: GO, data identical.
+- The harness reads each side as the migration's own users when they are set: with a dedicated target user the target's tables belong to that user (the restore runs --no-owner).
+

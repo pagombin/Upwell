@@ -70,7 +70,11 @@ func runScenario(t *testing.T, plugin string, sc scenario) {
 	}
 	name := "P1 " + sc.name + " " + plugin
 	id := e.defineMigration(name, []string{db}, set)
-	e.preflight(id)
+	for _, r := range e.preflight(id).Results {
+		if r.Level == "blocker" {
+			t.Logf("preflight blocker %s %s: %s", r.CheckID, r.Database, r.Message)
+		}
+	}
 	var cleanups []func()
 	run := func(f func(t *testing.T, e *Env, id, db string) func()) {
 		if f != nil {
@@ -108,7 +112,17 @@ func runScenario(t *testing.T, plugin string, sc scenario) {
 	time.Sleep(10 * time.Second) // the source's statistics settle before the writers step
 	op := e.startCutover(id)
 	v := e.migration(id).Migration.Flags.Verdict
-	n, diffs := compareDatabaseOn(t, srcConn, dst, db)
+	// Read each side as the migration's own users: with dedicated users the
+	// target's tables belong to the target user (the restore runs
+	// --no-owner), so doadmin may not read them.
+	srcRead, dstRead := srcConn, dst
+	if u, ok := sc.settings["_source_user"].(string); ok {
+		srcRead.User = u
+	}
+	if u, ok := sc.settings["_target_user"].(string); ok {
+		dstRead.User = u
+	}
+	n, diffs := compareDatabaseOn(t, srcRead, dstRead, db)
 	switch {
 	case v == "GO" && len(diffs) > 0:
 		logVerification(t, e, id)

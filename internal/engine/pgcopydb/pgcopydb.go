@@ -79,8 +79,9 @@ func (e *Engine) Capabilities() engine.Capabilities {
 }
 
 const (
-	filtersFile = "filters.ini"
-	splitFile   = "split-tables-larger-than"
+	filtersFile   = "filters.ini"
+	skipItemsFile = "skip-items"
+	splitFile     = "split-tables-larger-than"
 )
 
 var plainName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]*$`)
@@ -185,6 +186,10 @@ func (e *Engine) Plan(d engine.DatabaseSpec, resume bool) (engine.RunPlan, error
 		}
 		env["PATH"] = d.ClientBinDir + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 	}
+	// Patch 0015: restore entries to leave out, written by Start (D121).
+	if len(d.SkipItems) > 0 {
+		env["PGCOPYDB_SKIP_ITEMS_FILE"] = filepath.Join(d.RunDir, skipItemsFile)
+	}
 	// No PGOPTIONS: a pooler such as PgBouncer refuses startup options, and
 	// pgcopydb already sets synchronous_commit, maintenance_work_mem and the
 	// timeouts with SET in its own sessions (copydb.c dstSettings).
@@ -203,6 +208,11 @@ func (e *Engine) Start(ctx context.Context, p engine.RunPlan, d engine.DatabaseS
 	}
 	if err := writeFilters(p.RunDir, d.ExcludeSchemas); err != nil {
 		return err
+	}
+	if len(d.SkipItems) > 0 {
+		if err := os.WriteFile(filepath.Join(p.RunDir, skipItemsFile), []byte(strings.Join(d.SkipItems, "\n")+"\n"), 0o640); err != nil {
+			return err
+		}
 	}
 	if !p.Resume && d.SplitLarger != "" && d.SplitLarger != "off" && d.SplitLarger != "auto" {
 		if err := os.WriteFile(filepath.Join(p.RunDir, splitFile), []byte(d.SplitLarger+"\n"), 0o640); err != nil {

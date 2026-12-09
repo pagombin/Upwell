@@ -1,0 +1,156 @@
+diff --git a/src/bin/pgcopydb/dump_restore.c b/src/bin/pgcopydb/dump_restore.c
+index 876262f..1c81d6d 100644
+--- a/src/bin/pgcopydb/dump_restore.c
++++ b/src/bin/pgcopydb/dump_restore.c
+@@ -839,6 +839,136 @@ upwell_is_engine_publication(ArchiveContentItem *item)
+ }
+ 
+ 
++/*
++ * Upwell patch (upwell-15): PGCOPYDB_SKIP_ITEMS_FILE names a file of restore
++ * items to leave out, one per line: "oid <catalog oid> <object oid>" for an
++ * object, or "name <restore list name>" for an entry without one (ACL and
++ * COMMENT entries are "0 0"). Upwell writes it for two reasons:
++ *
++ * - The grants on an extension's own objects that a platform changed on the
++ *   source (DigitalOcean grants pg_buffercache_pages to doadmin_group WITH
++ *   GRANT OPTION). The extension's objects belong to the target platform's
++ *   superuser, so the migration user may not grant on them and the whole
++ *   schema restore failed. Upwell applies them afterwards where it can.
++ * - Objects the user chose not to migrate.
++ */
++typedef struct UpwellSkipItems
++{
++	bool loaded;
++	int count;
++	char **names;
++	uint32_t *catOids;
++	uint32_t *objOids;
++	int oidCount;
++} UpwellSkipItems;
++
++static UpwellSkipItems upwellSkip = { 0 };
++
++static void
++upwell_load_skip_items(void)
++{
++	if (upwellSkip.loaded)
++	{
++		return;
++	}
++	upwellSkip.loaded = true;
++
++	char *path = getenv("PGCOPYDB_SKIP_ITEMS_FILE");
++
++	if (path == NULL || *path == '\0')
++	{
++		return;
++	}
++
++	FILE *fp = fopen(path, "r");
++
++	if (fp == NULL)
++	{
++		log_error("Failed to open PGCOPYDB_SKIP_ITEMS_FILE \"%s\": %m", path);
++		exit(EXIT_CODE_INTERNAL_ERROR);
++	}
++
++	char line[BUFSIZE];
++	int capNames = 0, capOids = 0;
++
++	while (fgets(line, sizeof(line), fp) != NULL)
++	{
++		size_t len = strlen(line);
++
++		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
++		{
++			line[--len] = '\0';
++		}
++
++		uint32_t catOid = 0, objOid = 0;
++
++		if (strncmp(line, "name ", 5) == 0)
++		{
++			if (upwellSkip.count == capNames)
++			{
++				capNames = capNames == 0 ? 16 : capNames * 2;
++				upwellSkip.names = realloc(upwellSkip.names, capNames * sizeof(char *));
++			}
++			upwellSkip.names[upwellSkip.count++] = strdup(line + 5);
++		}
++		else if (sscanf(line, "oid %u %u", &catOid, &objOid) == 2)
++		{
++			if (upwellSkip.oidCount == capOids)
++			{
++				capOids = capOids == 0 ? 16 : capOids * 2;
++				upwellSkip.catOids = realloc(upwellSkip.catOids, capOids * sizeof(uint32_t));
++				upwellSkip.objOids = realloc(upwellSkip.objOids, capOids * sizeof(uint32_t));
++			}
++			upwellSkip.catOids[upwellSkip.oidCount] = catOid;
++			upwellSkip.objOids[upwellSkip.oidCount++] = objOid;
++		}
++		else if (len > 0)
++		{
++			log_error("Failed to parse PGCOPYDB_SKIP_ITEMS_FILE line: %s", line);
++			exit(EXIT_CODE_INTERNAL_ERROR);
++		}
++	}
++	fclose(fp);
++
++	log_info("Leaving out %d object(s) and %d named entrie(s) of the restore "
++			 "(PGCOPYDB_SKIP_ITEMS_FILE)", upwellSkip.oidCount, upwellSkip.count);
++}
++
++
++static bool
++upwell_skip_item(ArchiveContentItem *item)
++{
++	upwell_load_skip_items();
++
++	if (item->objectOid != 0)
++	{
++		for (int i = 0; i < upwellSkip.oidCount; i++)
++		{
++			if (upwellSkip.catOids[i] == item->catalogOid &&
++				upwellSkip.objOids[i] == item->objectOid)
++			{
++				return true;
++			}
++		}
++		return false;
++	}
++
++	if (item->restoreListName == NULL)
++	{
++		return false;
++	}
++
++	for (int i = 0; i < upwellSkip.count; i++)
++	{
++		if (strcmp(upwellSkip.names[i], item->restoreListName) == 0)
++		{
++			return true;
++		}
++	}
++	return false;
++}
++
++
+ /*
+  * copydb_write_restore_list_hook is an iterator callback function.
+  */
+@@ -871,6 +1001,14 @@ copydb_write_restore_list_hook(void *ctx, ArchiveContentItem *item)
+ 		log_info("Skipping the engine's own publication: %s", name);
+ 	}
+ 
++	/* Upwell patch (upwell-15) */
++	if (!skip && upwell_skip_item(item))
++	{
++		skip = true;
++		log_info("Leaving out of the restore: %d; %u %u %s",
++				 item->dumpId, catOid, oid, name);
++	}
++
+ 	/*
+ 	 * In schemas-only mode (first pass when --requirements is used), skip all
+ 	 * non-SCHEMA archive entries so that only CREATE SCHEMA statements reach

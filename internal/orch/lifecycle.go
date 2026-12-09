@@ -626,6 +626,18 @@ func (o *Orchestrator) dbSpec(ctx context.Context, m Migration, d Database) (eng
 		spec.ExtraArgs = o.testHooks.ExtraEngineArgs(d.SourceName)
 	}
 	spec.ClientBinDir = o.clientBinDir(ctx, src.WithDB(d.SourceName))
+	// D121: grants a platform changed on extension objects are left out of
+	// the restore and applied after the copy, where the target allows.
+	if c, err := pg.Connect(ctx, src.WithDB(d.SourceName), 30*time.Second); err == nil {
+		if acls, err := pgpack.ExtensionACLsOf(ctx, c); err == nil {
+			for _, n := range acls.SkipNames {
+				spec.SkipItems = append(spec.SkipItems, "name "+n)
+			}
+		} else {
+			o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "reading the grants on extension objects: %v", err)
+		}
+		c.Close(ctx)
+	}
 	return spec, nil
 }
 
