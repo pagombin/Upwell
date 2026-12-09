@@ -817,6 +817,8 @@ func (o *Orchestrator) launch(ctx context.Context, m Migration, d Database) erro
 		}
 	}
 	os.RemoveAll(spec.RunDir)
+	o.forgetRunLog(m.ID, d.SourceName, filepath.Join(spec.RunDir, "engine.log"))
+	o.forgetRunLog(m.ID, d.SourceName, o.runLog(d))
 	plan, err := o.eng.Plan(spec, false)
 	if err != nil {
 		done("failed: " + err.Error())
