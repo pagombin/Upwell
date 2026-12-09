@@ -985,8 +985,13 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	}
 	p = r.probe(ctx, "dst_conflicts", "", d.Source)
 	p.fail(tcErr)
+	// An extension's members (pg_buffercache's view, pg_stat_statements) are
+	// the extension's, not the customer's: on both sides they are left out,
+	// and the extension itself is compared by the extensions check (D131,
+	// Anco failure 11).
 	objQ := `SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-		WHERE c.relkind IN ('r','p','S','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema','upwell') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' ORDER BY 1`
+		WHERE c.relkind IN ('r','p','S','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema','upwell') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'
+		AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') ORDER BY 1`
 	srcObjs := p.strings(sc, objQ)
 	var dstObjs []string
 	if tc != nil {
@@ -1022,8 +1027,19 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	for _, n := range p.strings(r.dst, `SELECT name FROM pg_available_extensions`) {
 		avail[n] = true
 	}
-	var missingExt, providerExt []string
+	// An extension already installed in the target database (created there
+	// by a superuser, as pgextwlist does, or by the platform) is satisfied.
+	installed := map[string]bool{}
+	if tc != nil {
+		for _, n := range p.strings(tc, `SELECT extname FROM pg_extension`) {
+			installed[n] = true
+		}
+	}
+	var missingExt, providerExt, present []string
 	for _, x := range srcExt {
+		if installed[x] {
+			present = append(present, x)
+		}
 		if _, ok := ProviderExtensions[x]; ok {
 			// Left out of the copy at launch (D76); the launch refuses it
 			// if its schema also holds the customer's objects.
@@ -1036,10 +1052,13 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	if len(providerExt) > 0 {
 		left = " " + strings.Join(providerExt, ", ") + " is the source provider's own management extension and will be left out of the copy."
 	}
+	if len(present) > 0 {
+		left += " Satisfied because already installed on the target: " + strings.Join(present, ", ") + "."
+	}
 	if len(missingExt) > 0 {
-		p.emit(check.Blocker, true, "These source extensions are not available on the target: "+strings.Join(missingExt, ", ")+"."+left, "Ask for them to be enabled on the Advanced cluster, or remove them from the source.", map[string]any{"missing": missingExt, "source": srcExt, "left_out": providerExt})
+		p.emit(check.Blocker, true, "These source extensions are not available on the target: "+strings.Join(missingExt, ", ")+"."+left, "Ask for them to be enabled on the Advanced cluster, or remove them from the source.", map[string]any{"missing": missingExt, "source": srcExt, "left_out": providerExt, "installed_on_target": present})
 	} else {
-		p.ok(fmt.Sprintf("All %d source extension(s) are available on the target.%s", len(srcExt)-len(providerExt), left), map[string]any{"source": srcExt, "left_out": providerExt})
+		p.ok(fmt.Sprintf("All %d source extension(s) are available on the target.%s", len(srcExt)-len(providerExt), left), map[string]any{"source": srcExt, "left_out": providerExt, "installed_on_target": present})
 	}
 
 	// xml columns need a target built with XML support; without it the

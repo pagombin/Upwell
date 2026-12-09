@@ -744,3 +744,10 @@ The connection test says the same, with two new lines: `primary` (pg_is_in_recov
 Tests:
 - `TestPreflightPoolerEndpoint`: PgBouncer (session mode) knowing only defaultdb in front of the target, with the migrated database present behind it. Before: four blockers, three of them "Could not check: … no such database". After: one blocker, `direct_endpoint` on the target, and the connection test reports the pooler with and without chosen databases.
 - `TestPoolerRefusal` (unit): the Anco message and PgBouncer's "no such database" are pooler refusals; PostgreSQL's 3D000 and a refused startup parameter are not.
+
+## D131. Extension members are not conflicts or extra objects (Anco failure 11, R4.2)
+The conflict check listed every relation in both databases by name, so pg_buffercache's view (installed on both sides; on the target by a superuser, as pgextwlist does) was a hard conflict, and the platform's own pg_stat_statements and pg_stat_statements_info on the target were "objects only on the target". They belong to their extensions, which the copy creates or finds, not to the customer.
+
+`dst_conflicts` and `dst_extra_objects` now leave out every relation with a `pg_depend` row of type `e`, on both sides, as Restart from zero already does (D119). The extensions check reads what the target database already has installed and says that a source extension installed there is satisfied (`installed_on_target` in the evidence); it was never a blocker, but nothing said so. A user table on both sides is still a conflict.
+
+Test: `TestPreflightIgnoresExtensionMembers`: pg_buffercache on both sides, pg_stat_statements on the target only, and a user table on both. Before: `dst_conflicts` listed public.pg_buffercache, `dst_extra_objects` warned about pg_stat_statements and pg_stat_statements_info, and the extensions check did not mention the installed extension. After: only public.clash conflicts, no extra objects, and pg_buffercache is reported as already installed.

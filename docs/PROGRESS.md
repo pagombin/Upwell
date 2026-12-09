@@ -482,3 +482,4 @@ Goal: run real transactions through real migrations and prove that nothing is lo
 | Item | Status | Evidence |
 | --- | --- | --- |
 | Failure 1 / R2.1: a pooler (or standby) endpoint gave a cascade of per-database "could not check" blockers | fixed (D130) | one `direct_endpoint` blocker naming the direct primary; connection test lines `primary` and `endpoint`; `TestPreflightPoolerEndpoint` (4 blockers before, 1 after), `TestPoolerRefusal` |
+| Failure 11 / R4.2: conflict check flagged pg_buffercache, pg_stat_statements and pg_stat_statements_info | fixed (D131) | extension members (`pg_depend` type `e`) left out on both sides; an extension installed on the target is reported as satisfied; `TestPreflightIgnoresExtensionMembers` |
