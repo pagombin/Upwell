@@ -716,3 +716,6 @@ With a dedicated migration user on the source (LOGIN REPLICATION and pg_read_all
 
 Test: `TestDiscoverWithUnreachableDatabase`: a database with CONNECT revoked from PUBLIC and a user like the customer's. Before: no error and no databases. After: the migrated database listed and ticked with its size, the other skipped with the reason.
 
+## D118. The installer's package check could miss an available client
+Two new droplets stopped with "no PostgreSQL client 17 or newer is available" right after the PostgreSQL apt repository was added, which carries clients 17 and 18. The check was `apt-cache policy … | grep -q 'Candidate: [0-9]'` under `pipefail`: `grep -q` exits at its match, and if `apt-cache` is still writing its version table it dies of SIGPIPE (exit 141) and the check fails with the package available. That failure mode is shown in a shell (`seq … | grep -q` returns 141 under pipefail); whether it is what hit the droplets is not confirmed, since reproducing against apt.postgresql.org was not possible from the development sandbox. The check now captures `apt-cache policy`'s output and matches it in the shell (`has_candidate`), and the failure message names the command that shows what apt sees.
+
