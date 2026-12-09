@@ -31,6 +31,7 @@ type bundleFile struct {
 	Name       string `json:"name"`
 	Size       int    `json:"size"`
 	Redactions int    `json:"redactions"`
+	Binary     bool   `json:"binary,omitempty"` // packet captures: headers only, not redacted
 	data       []byte
 }
 
@@ -96,7 +97,7 @@ func tailFile(path string, max int64) []byte {
 	return b
 }
 
-func (s *Server) buildBundle(ctx context.Context, id string) (orch.Migration, []bundleFile, error) {
+func (s *Server) buildBundle(ctx context.Context, id, netMode string) (orch.Migration, []bundleFile, error) {
 	m, err := s.Orch.GetMigration(ctx, id)
 	if err != nil {
 		return m, nil, err
@@ -167,6 +168,8 @@ func (s *Server) buildBundle(ctx context.Context, id string) (orch.Migration, []
 			add("logs/engine-"+d.SourceName+".log", b)
 		}
 	}
+	// D97, D101: network diagnostics, limited to this migration's failures.
+	files = append(files, s.bundleNetwork(ctx, m, events, netMode)...)
 	engVer, _ := s.Orch.Engine().Version(ctx)
 	pgDump := ""
 	if out, err := exec.CommandContext(ctx, filepath.Join(s.Cfg.Engine.PgBinDir, "pg_dump"), "--version").Output(); err == nil {
@@ -181,7 +184,9 @@ func (s *Server) buildBundle(ctx context.Context, id string) (orch.Migration, []
 	}
 	sort.Slice(literals, func(i, j int) bool { return len(literals[i]) > len(literals[j]) })
 	for i := range files {
-		files[i].data, files[i].Redactions = redact(files[i].data, literals)
+		if !files[i].Binary {
+			files[i].data, files[i].Redactions = redact(files[i].data, literals)
+		}
 		files[i].Size = len(files[i].data)
 	}
 	manifest := map[string]any{"generated_at": store.Now(), "upwell": s.Version, "migration": m.ShortID, "name": m.Name, "redaction_rules": RedactionRules, "files": files}
@@ -224,7 +229,7 @@ func hostFacts(dataDir string) map[string]any {
 }
 
 func (s *Server) bundlePreview(w http.ResponseWriter, r *http.Request) error {
-	_, files, err := s.buildBundle(r.Context(), r.PathValue("id"))
+	_, files, err := s.buildBundle(r.Context(), r.PathValue("id"), r.URL.Query().Get("network"))
 	if err != nil {
 		return err
 	}
@@ -236,36 +241,55 @@ func (s *Server) bundlePreview(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) bundleDownload(w http.ResponseWriter, r *http.Request) error {
-	m, files, err := s.buildBundle(r.Context(), r.PathValue("id"))
+	m, files, err := s.buildBundle(r.Context(), r.PathValue("id"), r.URL.Query().Get("network"))
 	if err != nil {
 		return err
 	}
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
+	// Streamed: the archive is compressed straight into the response
+	// instead of being built in memory first (D101).
 	prefix := "upwell-support-" + m.ShortID + "-" + time.Now().UTC().Format("20060102T150405Z")
-	for _, f := range files {
-		if err := tw.WriteHeader(&tar.Header{Name: prefix + "/" + f.Name, Mode: 0o600, Size: int64(len(f.data)), ModTime: time.Now()}); err != nil {
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+prefix+`.tar.gz"`)
+	w.WriteHeader(200)
+	cw := &countWriter{w: w}
+	gz := gzip.NewWriter(cw)
+	tw := tar.NewWriter(gz)
+	werr := func() error {
+		for _, f := range files {
+			if err := tw.WriteHeader(&tar.Header{Name: prefix + "/" + f.Name, Mode: 0o600, Size: int64(len(f.data)), ModTime: time.Now()}); err != nil {
+				return err
+			}
+			if _, err := tw.Write(f.data); err != nil {
+				return err
+			}
+		}
+		if err := tw.Close(); err != nil {
 			return err
 		}
-		if _, err := tw.Write(f.data); err != nil {
-			return err
-		}
-	}
-	if err := tw.Close(); err != nil {
-		return err
-	}
-	if err := gz.Close(); err != nil {
-		return err
-	}
+		return gz.Close()
+	}()
 	red := 0
 	for _, f := range files {
 		red += f.Redactions
 	}
-	s.Audit.Append(r.Context(), actor(r), "migration.support_bundle", m.ID, nil, map[string]any{"files": len(files), "bytes": buf.Len(), "redactions": red})
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+prefix+`.tar.gz"`)
-	w.WriteHeader(200)
-	_, err = w.Write(buf.Bytes())
-	return err
+	after := map[string]any{"files": len(files), "bytes": cw.n, "redactions": red, "network": r.URL.Query().Get("network")}
+	if werr != nil {
+		after["error"] = werr.Error()
+	}
+	s.Audit.Append(r.Context(), actor(r), "migration.support_bundle", m.ID, nil, after)
+	if werr != nil {
+		s.Log.Logf("warn", "api", m.ID, "support bundle download ended early: %v", werr)
+	}
+	return nil // the status is sent; an error now cannot be reported to the client
+}
+
+type countWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }

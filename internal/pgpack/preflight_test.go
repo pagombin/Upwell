@@ -48,10 +48,22 @@ func TestToolMajorRegexp(t *testing.T) {
 func TestEngineCommitOrderFixed(t *testing.T) {
 	for v, want := range map[string]bool{
 		"0.18": false, "0.18-1.pgdg24.04+1": false, "0.19": false, "0.18.dirty": false,
-		"0.18+upwell.0": false, "0.18+upwell.1": true, "0.18+upwell.2": true, "0.19+upwell.1": true,
+		"0.18+upwell.0": false, "0.18+upwell.1": true, "0.18+upwell.2": true, "0.18+upwell.3": true, "0.19+upwell.1": true,
 	} {
 		if got := EngineCommitOrderFixed(v); got != want {
 			t.Errorf("EngineCommitOrderFixed(%q) = %v, want %v", v, got, want)
+		}
+	}
+}
+
+// D103: builds before upwell.4 wait 100 ms before applying each transaction
+// (at most about ten a second); they lose nothing, so preflight warns.
+func TestEngineApplyUnthrottled(t *testing.T) {
+	for v, want := range map[string]bool{
+		"0.18": false, "0.18+upwell.1": false, "0.18+upwell.3": false, "0.18+upwell.4": false, "0.18+upwell.5": true, "0.18+upwell.12": true, "0.19+upwell.5": true,
+	} {
+		if got := EngineApplyUnthrottled(v); got != want {
+			t.Errorf("EngineApplyUnthrottled(%q) = %v, want %v", v, got, want)
 		}
 	}
 }

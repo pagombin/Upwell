@@ -161,6 +161,11 @@ func (v *Vault) Rotate(ctx context.Context, newBox *Box) error {
 		all = append(all, r)
 	}
 	rows.Close()
+	// D117: a read cut short would re-encrypt only some secrets before the
+	// key changes, leaving the others unreadable.
+	if err := rows.Err(); err != nil {
+		return err
+	}
 	tx, err := v.Store.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err

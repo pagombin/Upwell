@@ -35,8 +35,11 @@ type DatabaseSpec struct {
 	Plugin      string // empty: engine default
 	RunDir      string
 	TableJobs   int
-	IndexJobs   int
-	SplitLarger string
+	// TCPUserTimeout ends an engine connection whose data goes unacknowledged
+	// this long (0: the kernel's own limit). D90, D98.
+	TCPUserTimeout time.Duration
+	IndexJobs      int
+	SplitLarger    string
 	// DropIfExists cleans the target of every object in the source's schema
 	// before restoring it: set on a launch that follows an earlier attempt
 	// (a restart from zero), whose objects may still be on the target.
@@ -102,6 +105,7 @@ const (
 	FailTransient     = "transient"
 	FailPermanent     = "permanent"
 	FailSlotLost      = "slot_lost"
+	FailChangesLost   = "changes_lost" // the changes the target still needs are gone (D108)
 	FailBaseCopy      = "base_copy_failed"
 	FailEndposReached = "endpos_reached" // not a failure: a clean end
 )
@@ -124,6 +128,13 @@ type Engine interface {
 	ParseLog(line string) LogRecord
 	Classify(r LogRecord) string
 	CopyRoles(ctx context.Context, src, dst pg.Conn, runDir string) (string, error)
+}
+
+// Retargeter is implemented by an engine that records its endpoints and
+// must be told when a stopped database moves to another address of the same
+// clusters (D100). It reports whether anything changed.
+type Retargeter interface {
+	Retarget(ctx context.Context, d DatabaseSpec) (bool, error)
 }
 
 // StopResult reports how a stop went.

@@ -1,16 +1,16 @@
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate, useParams } from "react-router-dom";
-import { api } from "../lib/api";
-import { backlogKnown, copyEtaMs, dbCopyEtaMs, dbCopyFraction, lifecycleBad, lifecycleIndex, overallProgress, rateFrom, readyForCutover } from "../lib/derive";
+import { api, ApiError } from "../lib/api";
+import { backlogKnown, catchUps, copyEtaMs, dbCopyEtaMs, dbCopyFraction, lifecycleBad, lifecycleIndex, overallProgress, rateFrom, readyForCutover } from "../lib/derive";
 import { ago, bytes, count, duration, pct, rate, time } from "../lib/format";
 import { type Loaded, useApi, useNow, useStream } from "../lib/hooks";
 import { useSession } from "../lib/session";
-import type { Alert, EventRow, MigrationView, Series } from "../lib/types";
+import type { Alert, Connection, EventRow, MigrationView, Series } from "../lib/types";
 import { Sparkline } from "../components/charts";
 import { useOps } from "../components/ops";
 import { DataTable } from "../components/table";
 import { MIG_TABS } from "../components/shell";
-import { Card, ConfirmDialog, Dialog, Empty, ErrorState, Pill, ProgressBar, Skeleton, StaleBadge, Tile, Trunc, useAction } from "../components/ui";
+import { Card, ConfirmDialog, Dialog, Empty, ErrorState, Field, LongText, Pill, ProgressBar, Skeleton, StaleBadge, Tile, Trunc, useAction, useToast } from "../components/ui";
 import { Stepper } from "./home";
 import { lagOf, safetySignals, sampleAge, SafetyStrip, StatusSummary, statusSummary, TrendsCard } from "../components/overview";
 
@@ -82,12 +82,137 @@ export function MigrationLayout() {
   );
 }
 
+// RerunDialog resets a started migration to its definition to run it again
+// (D105). The finished run stays in the run history.
+function RerunDialog({ v, onClose, onStarted }: { v: MigrationView; onClose: () => void; onStarted: (op: string) => void }) {
+  const m = v.migration;
+  const [keep, setKeep] = useState(false);
+  const inc = v.databases.filter((d) => d.include);
+  return (
+    <ConfirmDialog title="Run this migration again" danger typeToConfirm={m.name} confirmLabel="Run again" onClose={onClose}
+      onConfirm={async (t) => { const r = await api.post<{ operation_id: string }>(`/api/v1/migrations/${m.id}/rerun`, { confirm: t, keep_target: keep }); onStarted(r.operation_id); }}>
+      <p>The connections, permission record, settings and databases are kept. Upwell will:</p>
+      <ol>
+        <li>record this run in the run history{m.flags.verdict ? ` (verdict ${m.flags.verdict})` : m.flags.aborted ? " (aborted)" : ""}, with its report;</li>
+        <li>stop the engines{m.flags.freeze ? " and undo the write freeze" : ""};</li>
+        <li>remove each database's replication slot, publication, origin, heartbeat objects and work directory;</li>
+        <li>{keep ? "leave the target databases as they are (the next start overwrites what came from the source)" : <>reset the target databases <span className="mono">{inc.map((d) => d.target_name).join(", ")}</span>: a database is dropped only when everything in it came from the source, otherwise only the source's tables are dropped</>};</li>
+        <li>return the migration to its setup, where you can change databases or options, run preflight, and start.</li>
+      </ol>
+      <label className="check"><input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} />Keep the target databases as they are</label>
+      <p className="small muted">Not available once applications were marked as switched to the target, or during a cutover.</p>
+    </ConfirmDialog>
+  );
+}
+
+// StartDialog starts a migration whose preflight passed, from its page
+// (D104): no need to walk the setup again after leaving preflight running.
+function StartDialog({ v, onClose, onDone }: { v: MigrationView; onClose: () => void; onDone: () => void }) {
+  const m = v.migration;
+  const sum = v.preflight!.summary;
+  const offline = (v.settings_effective?.mode ?? "online") === "offline";
+  const [reviewed, setReviewed] = useState(false);
+  const [err, setErr] = useState<ApiError>();
+  const [busy, setBusy] = useState(false);
+  const nav = useNavigate();
+  const start = async () => {
+    setBusy(true); setErr(undefined);
+    try { await api.post(`/api/v1/migrations/${m.id}/start`, { warnings_reviewed: reviewed }); onDone(); onClose(); }
+    catch (e) { setErr(e as ApiError); } finally { setBusy(false); }
+  };
+  return (
+    <Dialog title="Start migration" onClose={onClose} footer={<>
+      <button onClick={onClose}>Cancel</button>
+      {offline
+        ? <button className="primary" onClick={() => nav(`/migrations/${m.short_id}/setup?step=6`)}>Open the plan review</button>
+        : <button className="primary" disabled={busy || (sum.needs_warning_review && !reviewed)} onClick={start}>{busy && <span className="spin" />}Start migration</button>}
+    </>}>
+      <div className="stack">
+        <p>Preflight passed {v.preflight?.ended_at ? time(v.preflight.ended_at) : ""}: {sum.ok} checks OK, {sum.warnings} warning{sum.warnings === 1 ? "" : "s"}, {sum.blockers} blocker{sum.blockers === 1 ? "" : "s"} ({sum.accepted || 0} accepted). {v.included} database{v.included === 1 ? "" : "s"}, {bytes(v.total_bytes)}.</p>
+        {offline
+          ? <p>This is an offline migration: the plan review asks you to confirm that writes have stopped, or to freeze them, before it starts.</p>
+          : <p>Each database gets its engine, replication slot and origin; the base copy starts right away (or waits for the run lock).</p>}
+        {sum.needs_warning_review && !offline && <label className="check"><input type="checkbox" checked={reviewed} onChange={(e) => setReviewed(e.target.checked)} />I reviewed the {sum.warnings} preflight warnings (<Link to={`/migrations/${m.short_id}/preflight`}>see them</Link>)</label>}
+        {err && <ErrorState error={err} />}
+      </div>
+    </Dialog>
+  );
+}
+
+// Engines run in these states; an address change waits for them (D100).
+const ENGINE_STATES = ["preparing", "base_copy", "catch_up", "in_sync", "draining", "degraded"];
+
+// ConnectionsDialog changes a started migration's source or target
+// connection within the rules the server enforces (D100): a password at any
+// time, another address of the same cluster only with no engine running.
+function ConnectionsDialog({ v, onClose, onDone }: { v: MigrationView; onClose: () => void; onDone: () => void }) {
+  const [kind, setKind] = useState<"source" | "target">("source");
+  const c: Connection | undefined = kind === "source" ? v.source : v.target;
+  const init = (c?: Connection) => ({ host: c?.host || "", port: c?.port || 25060, user: c?.user || "doadmin", password: "", dbname: c?.dbname || "defaultdb", sslmode: c?.sslmode || "require", ca_cert: c?.ca_cert || "", storage_gb: c?.storage_gb || 0 });
+  const [f, setF] = useState(() => init(c));
+  const [err, setErr] = useState<ApiError>();
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  const m = v.migration;
+  const running = v.databases.filter((d) => d.include && ENGINE_STATES.includes(d.state));
+  const inCutover = !!m.flags.cutover && !m.flags.cutover.ended_at;
+  const pick = (k: "source" | "target") => { setKind(k); setF(init(k === "source" ? v.source : v.target)); setErr(undefined); };
+  const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => setF({ ...f, [k]: e.target.value });
+  const endpoint = !!c && (f.host.trim() !== c.host || Number(f.port) !== c.port || f.user !== c.user || f.dbname !== c.dbname || f.sslmode !== c.sslmode || f.ca_cert.trim() !== (c.ca_cert || "").trim());
+  const changed = endpoint || !!f.password || (Number(f.storage_gb) || 0) !== (c?.storage_gb || 0);
+  const blocked = endpoint && (running.length > 0 || inCutover);
+  const save = async () => {
+    setBusy(true); setErr(undefined);
+    try {
+      await api.put(`/api/v1/migrations/${m.id}/connections/${kind}`, { ...f, host: f.host.trim(), port: Number(f.port), storage_gb: Number(f.storage_gb) || 0 });
+      toast("ok", `${kind === "source" ? "Source" : "Target"} connection changed`);
+      onDone(); onClose();
+    } catch (e) { setErr(e as ApiError); } finally { setBusy(false); }
+  };
+  return (
+    <Dialog title="Change a connection" onClose={onClose} wide footer={<>
+      <button onClick={onClose}>Cancel</button>
+      <button className="primary" onClick={save} disabled={busy || !changed || blocked || !f.host.trim()}>{busy && <span className="spin" />}Save</button>
+    </>}>
+      <div className="stack">
+        <div className="row" role="radiogroup" aria-label="Connection">
+          <label className="row small"><input type="radio" checked={kind === "source"} onChange={() => pick("source")} />Source</label>
+          <label className="row small"><input type="radio" checked={kind === "target"} onChange={() => pick("target")} />Target</label>
+        </div>
+        <div className="callout info"><div className="body">
+          <strong>What can change now</strong>
+          <span>A new password can change at any time; Upwell checks that it works first. Running engines keep their sessions, and their next connection uses it.{kind === "target" ? " So can the target storage size." : ""}</span>
+          <span>The host, port, user, database, TLS mode or CA can change only while no engine runs, and only to another address of the same cluster, for example the private hostname instead of the public one, or a connection pool. Upwell checks that it reaches the same cluster. A different cluster needs a new migration.</span>
+          {running.length > 0 && <span>Running now: {running.map((d) => d.source_name).join(", ")}. Stop them on the Databases tab, or pause the migration, to change the address.</span>}
+          {inCutover && <span>A cutover is in progress: only the password can change until it ends.</span>}
+        </div></div>
+        <div className="fieldgrid">
+          <Field label="Host"><input value={f.host} onChange={set("host")} spellCheck={false} /></Field>
+          <Field label="Port"><input type="number" value={f.port} onChange={set("port")} /></Field>
+          <Field label="User"><input value={f.user} onChange={set("user")} autoComplete="off" /></Field>
+          <Field label="New password" hint="Leave empty to keep the stored one."><input type="password" value={f.password} onChange={set("password")} autoComplete="new-password" /></Field>
+          <Field label="Maintenance database"><input value={f.dbname} onChange={set("dbname")} /></Field>
+          <Field label="TLS mode">
+            <select value={f.sslmode} onChange={set("sslmode")}>
+              <option value="verify-full">verify-full (needs the CA certificate)</option><option value="require">require</option><option value="prefer">prefer</option><option value="disable">disable (local testing only)</option>
+            </select>
+          </Field>
+          {kind === "target" && <Field label="Target storage (GB)"><input type="number" value={f.storage_gb} onChange={set("storage_gb")} /></Field>}
+        </div>
+        {f.sslmode === "verify-full" && <Field label="CA certificate (PEM)"><textarea className="mono" value={f.ca_cert} onChange={set("ca_cert")} spellCheck={false} /></Field>}
+        {blocked && <div className="callout warn" role="status"><div className="body">This changes where Upwell connects, which cannot happen while {inCutover ? "a cutover is in progress" : "an engine runs"}. Only a password change can be saved now.</div></div>}
+        {err && <ErrorState error={err} />}
+      </div>
+    </Dialog>
+  );
+}
+
 function MigrationActions({ v, refresh }: { v: MigrationView; refresh: () => void }) {
   const { can } = useSession();
   const { run, busy } = useAction();
   const ops = useOps();
   const nav = useNavigate();
-  const [dlg, setDlg] = useState<"abort" | "cleanup" | "delete" | "pause" | "bundle" | null>(null);
+  const [dlg, setDlg] = useState<"abort" | "cleanup" | "delete" | "pause" | "bundle" | "conn" | "start" | "rerun" | null>(null);
   const m = v.migration, f = m.flags;
   if (!can("operator")) return null;
   if (m.fixture) return <div className="actions"><span className="small muted">Demonstration data: actions are turned off</span></div>;
@@ -95,13 +220,21 @@ function MigrationActions({ v, refresh }: { v: MigrationView; refresh: () => voi
   const mid = m.id;
   return (
     <div className="actions">
-      {!f.started && !f.cleaned_up && <Link className="btn" to={`/migrations/${m.short_id}/setup`}>Continue setup</Link>}
+      {!f.started && !f.cleaned_up && f.preflight_ok && v.preflight?.state === "done" && v.preflight.summary.can_start && <button className="primary" onClick={() => setDlg("start")}>Start migration</button>}
+      {!f.started && !f.cleaned_up && <Link className="btn" to={`/migrations/${m.short_id}/setup`}>{f.preflight_ok ? "Review setup" : "Continue setup"}</Link>}
+      {dlg === "start" && <StartDialog v={v} onClose={() => setDlg(null)} onDone={refresh} />}
       {f.started && !f.paused && !f.aborted && !f.verdict && !inCutover && <button onClick={() => setDlg("pause")}>Pause</button>}
       {f.started && f.paused && !f.aborted && <button className="primary" disabled={!!busy} onClick={() => run("resume", () => api.post(`/api/v1/migrations/${mid}/resume`), "Resuming every database").then(refresh)}>Resume</button>}
       {f.started && !f.aborted && !f.verdict && !inCutover && <button className="danger" onClick={() => setDlg("abort")}>Abort</button>}
       {(f.aborted || f.verdict || !f.started) && !f.cleaned_up && !f.cleanup_running && <button onClick={() => setDlg("cleanup")}>Clean up</button>}
       {f.cleaned_up && <button className="danger" onClick={() => setDlg("delete")}>Delete</button>}
+      {f.started && !f.aborted && !f.cleaned_up && !f.verdict && <button className="ghost" onClick={() => setDlg("conn")}>Connections</button>}
+      {f.started && !inCutover && !f.apps_switched && !f.cleanup_running && <button onClick={() => setDlg("rerun")}>Run again</button>}
+      {dlg === "rerun" && (
+        <RerunDialog v={v} onClose={() => setDlg(null)} onStarted={(op) => { ops.open(op, "Run again"); refresh(); }} />
+      )}
       <button className="ghost" onClick={() => setDlg("bundle")}>Support bundle</button>
+      {dlg === "conn" && <ConnectionsDialog v={v} onClose={() => setDlg(null)} onDone={refresh} />}
       {dlg === "bundle" && <SupportBundleDialog mig={mid} onClose={() => setDlg(null)} />}
       {dlg === "pause" && (
         <ConfirmDialog title="Pause every database" confirmLabel="Pause" onClose={() => setDlg(null)} onConfirm={async () => { await api.post(`/api/v1/migrations/${mid}/pause`); refresh(); }}>
@@ -160,6 +293,8 @@ export function OverviewTab() {
   const inSync = v.state_counts["in_sync"] || 0;
   const backlog = inc.reduce((a, d) => a + (backlogKnown(d) || 0), 0);
   const summary = statusSummary(v, metrics.data, now);
+  const catchup = catchUps(v, metrics.data);
+  const worst = catchup[0];
   const signals = safetySignals(v, now);
   return (
     <div className="stack" style={{ gap: 24 }}>
@@ -173,8 +308,15 @@ export function OverviewTab() {
         <Tile label="Base copy" value={pct(prog * 100)} sub={<ProgressBar value={prog} label="Overall base copy progress" />} />
         <Tile label="Copy ETA" value={eta ? duration(eta) : prog >= 1 ? "Done" : m.flags.started ? "Measuring" : "Not started"} sub={eta ? `around ${time(now + eta, false)}` : "From target growth over 5 minutes"} />
         <Tile label="In sync" value={`${inSync} of ${v.included}`} sub={readyForCutover(v) ? <Link to="cutover">Ready for cutover</Link> : "Cutover needs every database in sync"} />
-        <Tile label="Total backlog" value={bytes(backlog)} title={`${backlog.toLocaleString("en-US")} bytes`} sub={`Source WAL ${rate(v.cluster?.src_wal_rate)}`} />
+        <Tile label="Total backlog" value={bytes(backlog)} title={`${backlog.toLocaleString("en-US")} bytes`} sub={worst ? (worst.growing ? `Growing ${rate(-(worst.drain || 0))} (${worst.db})` : worst.etaMs ? `Draining ${rate(worst.drain)}: about ${duration(worst.etaMs)}` : `Source WAL ${rate(v.cluster?.src_wal_rate)}`) : `Source WAL ${rate(v.cluster?.src_wal_rate)}`} />
       </div>
+      {catchup.filter((c) => c.restartFaster || c.growing).map((c) => (
+        <div key={c.db} className="callout warn" role="status"><div className="body">
+          <strong>{c.db}: {c.growing ? "the backlog is growing" : `catching up will take about ${duration(c.etaMs)}`}</strong>
+          <span>{bytes(c.backlog)} of changes wait to be applied, {c.growing ? `and the backlog grew by ${rate(-(c.drain || 0))} over the last 15 minutes: the engine applies changes more slowly than the source writes them.` : `draining at ${rate(c.drain)}.`}{c.baseCopyMs ? ` Its last base copy took ${duration(c.baseCopyMs)}.` : ""}</span>
+          {c.restartFaster && <span>Restarting {c.db} from zero (open it below, then Restart from zero) would likely be faster. The new copy starts from a fresh snapshot, but it will fall behind again if the source keeps writing at this rate.</span>}
+        </div></div>
+      ))}
       <Card title="Databases">
         <DataTable label="Databases" rows={inc} rowKey={(d) => d.id} csvName={`upwell-${m.short_id}-databases`}
           filterText={(d) => d.source_name + " " + d.state}
@@ -229,7 +371,7 @@ export function EventList({ rows, now }: { rows: EventRow[]; now: number }) {
           <div className="row" style={{ gap: 8 }}>
             <span className="small muted" title={time(e.ts)} style={{ width: 90 }}>{ago(e.ts, now)}</span>
             {e.database && <span className="mono small" style={{ maxWidth: 220 }}><Trunc>{e.database}</Trunc></span>}
-            <span className="wrapany" style={{ flex: 1, minWidth: 200 }}>{e.message}</span>
+            <span style={{ flex: 1, minWidth: 200 }}><LongText text={e.message} /></span>
           </div>
         </li>
       ))}
@@ -242,10 +384,21 @@ interface BundlePreview { files: { name: string; size: number; redactions: numbe
 
 // The support bundle (overnight item 6): what it holds, previewed before download.
 function SupportBundleDialog({ mig, onClose }: { mig: string; onClose: () => void }) {
-  const pv = useApi<BundlePreview>(`/api/v1/migrations/${mig}/support-bundle`);
+  // D101: network captures limited to this migration's failures by default.
+  const [net, setNet] = useState<"" | "full" | "none">("");
+  const q = net ? `?network=${net}` : "";
+  const pv = useApi<BundlePreview>(`/api/v1/migrations/${mig}/support-bundle${q}`);
   return (
-    <Dialog title="Support bundle" wide onClose={onClose} footer={<><button onClick={onClose}>Close</button><a className="btn primary" href={`/api/v1/migrations/${mig}/support-bundle/download`} download>Download .tar.gz</a></>}>
-      <p>A .tar.gz for support: the migration's settings and connections (without passwords), databases, preflight, verification, operations, events, alerts, 24 hours of metrics, the report, Upwell's and the engine's logs, versions and host facts. Downloading it is recorded in the audit log.</p>
+    <Dialog title="Support bundle" wide onClose={onClose} footer={<><button onClick={onClose}>Close</button><a className="btn primary" href={`/api/v1/migrations/${mig}/support-bundle/download${q}`} download>Download .tar.gz</a></>}>
+      <p>A .tar.gz for support: the migration's settings and connections (without passwords), databases, preflight, verification, operations, events, alerts, 24 hours of metrics, the report, Upwell's and the engine's logs, network diagnostics, versions and host facts. Downloading it is recorded in the audit log.</p>
+      <label className="field" style={{ maxWidth: 520 }}>
+        <span className="lbl">Network captures</span>
+        <select value={net} onChange={(e) => setNet(e.target.value as "" | "full" | "none")}>
+          <option value="">Around this migration's failures, its clusters only (smallest)</option>
+          <option value="full">Everything from the last 48 hours, every cluster (up to 40 MB)</option>
+          <option value="none">None: incident reports only</option>
+        </select>
+      </label>
       {pv.error ? <ErrorState error={pv.error} retry={pv.refresh} /> : !pv.data ? <Skeleton lines={6} /> : <>
         <div className="tablewrap"><table className="data" aria-label="Support bundle files">
           <thead><tr><th>File</th><th>Size</th><th>Values removed</th></tr></thead>

@@ -5,7 +5,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -102,8 +104,8 @@ func (e *Engine) Plan(d engine.DatabaseSpec, resume bool) (engine.RunPlan, error
 		return engine.RunPlan{}, fmt.Errorf("an offline copy cannot be resumed; restart it from zero")
 	}
 	args := []string{"clone", "--follow",
-		"--source", d.SourceConn.WithDB(d.Source).EngineURI(),
-		"--target", d.TargetConn.WithDB(d.Target).EngineURI(),
+		"--source", d.SourceConn.WithDB(d.Source).EngineURI(d.TCPUserTimeout),
+		"--target", d.TargetConn.WithDB(d.Target).EngineURI(d.TCPUserTimeout),
 		"--dir", work,
 		"--slot-name", d.SlotName,
 		"--origin", d.OriginName,
@@ -171,6 +173,10 @@ func (e *Engine) Plan(d engine.DatabaseSpec, resume bool) (engine.RunPlan, error
 	}
 	pass := filepath.Join(d.RunDir, "pgpass")
 	env := map[string]string{"PGPASSFILE": pass, "PGAPPNAME": "upwell-engine"}
+	if d.SlotName != "" {
+		// Patch 0009: the engine's own publication is not restored on the target.
+		env["PGCOPYDB_SKIP_PUBLICATION"] = d.SlotName
+	}
 	// No PGOPTIONS: a pooler such as PgBouncer refuses startup options, and
 	// pgcopydb already sets synchronous_commit, maintenance_work_mem and the
 	// timeouts with SET in its own sessions (copydb.c dstSettings).
@@ -450,6 +456,11 @@ func (e *Engine) Cleanup(ctx context.Context, d engine.DatabaseSpec, opts engine
 		return done, fmt.Errorf("checking for origin %s: %w", d.OriginName, err)
 	}
 	if n > 0 {
+		// D108: behind a pooler a server session kept from the engine may
+		// still hold the origin, and the drop would fail on it.
+		if did, err := pg.ReleaseOrigin(ctx, d.TargetConn.WithDB(d.Target), d.OriginName); err == nil && len(did) > 0 {
+			done = append(done, "released origin "+d.OriginName+": "+strings.Join(did, "; "))
+		}
 		if _, err := dst.Exec(ctx, `SELECT pg_replication_origin_drop($1)`, d.OriginName); err != nil {
 			dst.Close(ctx)
 			return done, fmt.Errorf("dropping origin %s: %w", d.OriginName, err)
@@ -457,13 +468,20 @@ func (e *Engine) Cleanup(ctx context.Context, d engine.DatabaseSpec, opts engine
 		done = append(done, "dropped origin "+d.OriginName)
 	}
 	dst.Close(ctx)
-	if opts.DropHeartbeat {
-		if t, err := pg.Connect(ctx, d.TargetConn.WithDB(d.Target), 30*time.Second); err == nil {
+	if t, err := pg.Connect(ctx, d.TargetConn.WithDB(d.Target), 30*time.Second); err == nil {
+		// D112: older builds restored the engine's publication on the target.
+		var had bool
+		if pg.QueryRow(ctx, t, `SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)`, d.SlotName).Scan(&had) == nil && had {
+			if _, err := t.Exec(ctx, `DROP PUBLICATION IF EXISTS `+pg.QuoteIdent(d.SlotName)); err == nil {
+				done = append(done, "dropped publication "+d.SlotName+" on target")
+			}
+		}
+		if opts.DropHeartbeat {
 			if _, err := t.Exec(ctx, `DROP SCHEMA IF EXISTS upwell CASCADE`); err == nil {
 				done = append(done, "dropped heartbeat schema on target")
 			}
-			t.Close(ctx)
 		}
+		t.Close(ctx)
 	}
 	if opts.RemoveWorkDir {
 		os.RemoveAll(p.WorkDir)
@@ -517,6 +535,9 @@ var (
 	permanent = regexp.MustCompile(`password authentication failed|permission denied|no pg_hba\.conf entry|No space left on device|out of memory|must be owner of|syntax error|does not exist`)
 	transient = regexp.MustCompile(`could not connect|Connection refused|server closed the connection|terminating connection|connection to server .* failed|timeout|too many connections|the database system is (starting up|shutting down)|could not receive data|SSL SYSCALL|broken pipe|Connection reset`)
 	cleanEnd  = regexp.MustCompile(`Follow mode is now done, reached endpos|Current endpos .* was previously reached`)
+	// D108: the apply starts from the target's replication origin and opens
+	// the CDC file holding that position; pgcopydb had already removed it.
+	cdcFileGone = regexp.MustCompile(`Failed to open "([^"]+-(?:output|replay)\.db)": unable to open database file`)
 )
 
 // Classify returns the failure class implied by one record. Slot loss is
@@ -529,6 +550,8 @@ func (e *Engine) Classify(r engine.LogRecord) string {
 		return engine.FailSlotLost
 	case r.Level != "error" && r.Level != "fatal":
 		return engine.FailNone
+	case cdcFileGone.MatchString(r.Msg) && cdcFileMissing(cdcFileGone.FindStringSubmatch(r.Msg)[1]):
+		return engine.FailChangesLost
 	case baseFail.MatchString(r.Msg):
 		return engine.FailBaseCopy
 	case permanent.MatchString(r.Msg):
@@ -537,6 +560,11 @@ func (e *Engine) Classify(r engine.LogRecord) string {
 		return engine.FailTransient
 	}
 	return engine.FailTransient
+}
+
+func cdcFileMissing(path string) bool {
+	_, err := os.Stat(path)
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // CopyRoles copies cluster roles once (best effort) without passwords, as a

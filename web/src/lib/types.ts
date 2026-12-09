@@ -29,13 +29,14 @@ export interface Database {
   hb_before_lsn?: string; hb_token?: string; endpos?: string; origin_lsn?: string; verdict?: string; retry_count: number; next_retry_at?: number;
   base_copy_done: boolean; created_at: number; updated_at: number;
 }
-export interface Connection { id: string; kind: string; host: string; port: number; user: string; dbname: string; sslmode: string; has_password: boolean; storage_gb?: number }
+export interface Connection { id: string; kind: string; host: string; port: number; user: string; dbname: string; sslmode: string; ca_cert?: string; has_password: boolean; storage_gb?: number }
 export interface Permission { customer: string; account_id: string; ticket: string; granted_by: string; granted_at: string; scope: string; notes?: string; locked_at?: number }
 export interface MigrationView {
   migration: Migration; databases: Database[]; included: number; state_counts: Record<string, number>; total_bytes: number;
   permission?: Permission | null; source?: Connection; target?: Connection; settings_effective?: Record<string, unknown>;
   preflight?: PreflightRun | null; live?: Record<string, Record<string, number>>; cluster?: Record<string, number>; now?: number;
   snapshot_waits?: Record<string, SnapshotWait>;
+  base_copy_ms?: Record<string, number>;
 }
 export interface SnapshotBlocker { pid: number; database: string; user: string; application: string; client: string; state: string; open_seconds: number }
 export interface SnapshotWait { since: number; at: number; blockers: SnapshotBlocker[] }
@@ -56,3 +57,13 @@ export interface Point { ts: number; v: number; min?: number; max?: number }
 export interface Series { name: string; database?: string; points: Point[] }
 export interface VerificationRow { database: string; check_id: string; result: string; title: string; detail: { message?: string; evidence?: Record<string, unknown> }; ts: number }
 export interface AuditEntry { seq: number; id: string; ts: number; user_id?: string; username?: string; ip?: string; action: string; target?: string; before?: unknown; after?: unknown; prev_hash: string; hash: string }
+
+// D105: finished runs.
+export interface RunDB { name: string; target: string; size_bytes: number; rows_estimate: number; tables: number; base_copy_ms?: number; verdict?: string; state: string; attempts: number }
+export interface RunSummary {
+  name: string; short_id: string; mode: string; source: string; target: string; started_at: number; ended_at: number; duration_ms: number; outcome: string;
+  write_pause_ms?: number; unverified_count?: number; total_bytes: number; total_rows: number; base_copy_ms?: number; copy_bytes_per_s?: number;
+  apply_avg_bytes_per_s?: number; apply_peak_bytes_per_s?: number; source_wal_avg_bytes_per_s?: number; peak_backlog_bytes?: number; peak_lag_seconds?: number;
+  critical_events: number; warning_events: number; databases: RunDB[];
+}
+export interface Run { id: string; migration_id: string; number: number; outcome: string; started_at: number; ended_at: number; summary: RunSummary; has_report: boolean }

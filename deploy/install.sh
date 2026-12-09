@@ -14,12 +14,11 @@
 # Everything is also written to /var/log/upwell/install.log.
 set -Eeuo pipefail
 
-PGCOPYDB_PIN="0.18"
 PGCOPYDB_TAG="v0.18"
 # The v0.18 tag plus deploy/pgcopydb/*.patch (D84: without them pgcopydb
 # loses transactions that overlap another one). Upwell refuses online
 # migrations with an engine that does not report this build.
-PGCOPYDB_BUILD="0.18+upwell.2"
+PGCOPYDB_BUILD="0.18+upwell.12"
 GO_VERSION="1.24.4"
 PORT_DEFAULT=443
 
@@ -109,13 +108,13 @@ backup_store() {
 if [[ $MODE == uninstall ]]; then
   n=$(engines_active)
   if [[ $n -gt 0 && $FORCE -eq 0 ]]; then fail "$n engine unit(s) are running. Finish or abort the migrations first, or pass --force."; fi
-  systemctl disable --now upwell.service upwell-health.timer upwell-firewall.path >/dev/null 2>&1 || true
+  systemctl disable --now upwell.service upwell-health.timer upwell-firewall.path upwell-netcapture.service >/dev/null 2>&1 || true
   systemctl stop 'upwell-eng@*' >/dev/null 2>&1 || true
   # The cluster rules Upwell added (D88); the conntrack setting reverts at the next boot.
   ufw show added 2>/dev/null | sed -nE "s/^ufw allow proto tcp from ([0-9a-fA-F.:]+) port ([0-9]+) comment 'upwell cluster'\$/\1 \2/p" | while read -r ip port; do
     ufw delete allow proto tcp from "$ip" port "$port" >/dev/null 2>&1 || true
   done
-  rm -f "$UNIT_DIR/upwell.service" "$UNIT_DIR/upwell-eng@.service" "$UNIT_DIR/upwell-health.service" "$UNIT_DIR/upwell-health.timer" "$UNIT_DIR/upwell-firewall.service" "$UNIT_DIR/upwell-firewall.path" /usr/local/lib/upwell/upwell-firewall /etc/sysctl.d/60-upwell-conntrack.conf /etc/modules-load.d/upwell.conf "$POLKIT" "$LOGROTATE" "$BIN" "$BIN.prev"
+  rm -f "$UNIT_DIR/upwell.service" "$UNIT_DIR/upwell-eng@.service" "$UNIT_DIR/upwell-health.service" "$UNIT_DIR/upwell-health.timer" "$UNIT_DIR/upwell-firewall.service" "$UNIT_DIR/upwell-firewall.path" /usr/local/lib/upwell/upwell-firewall "$UNIT_DIR/upwell-netcapture.service" /usr/local/lib/upwell/upwell-netcapture /etc/sysctl.d/60-upwell-conntrack.conf /etc/modules-load.d/upwell.conf "$POLKIT" "$LOGROTATE" "$BIN" "$BIN.prev"
   systemctl daemon-reload
   say "uninstall" "removed the service, units, polkit rule and binary"
   if [[ $PURGE -eq 1 ]]; then
@@ -142,7 +141,7 @@ fi
 # ---------- packages
 
 # sqlite3 takes consistent backups of the store before an upgrade.
-PKGS=(curl ca-certificates gnupg ufw chrony jq openssl sqlite3)
+PKGS=(curl ca-certificates gnupg ufw chrony jq openssl sqlite3 iproute2 tcpdump)
 # polkit lets the upwell user start and stop its engine units (the rule below).
 if apt-cache show polkitd >/dev/null 2>&1; then PKGS+=(polkitd); else PKGS+=(policykit-1); fi
 missing=()
@@ -165,7 +164,10 @@ elif check; then would "postgresql client" "add the PGDG repository and install 
 else
   if ! apt-cache policy "postgresql-client-$PG_CLIENT_MIN" 2>/dev/null | grep -q 'Candidate: [0-9]'; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-common >>"$LOGFILE" 2>&1 || fail "installing postgresql-common failed"
-    yes | /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y >>"$LOGFILE" 2>&1 || fail "could not add the PGDG apt repository"
+    # -y answers its prompt. Not "yes | ...": under pipefail, yes is killed by
+    # SIGPIPE once the script exits, and the line failed after the
+    # repository had been added.
+    /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y </dev/null >>"$LOGFILE" 2>&1 || fail "could not add the PGDG apt repository"
   fi
   old=$have; have=""
   for v in 18 17; do
@@ -196,7 +198,22 @@ else
   # in deploy/pgcopydb.
   say "pgcopydb" "building $PGCOPYDB_BUILD from source (found ${cur:-none})"
   dev=$(client_major); dev=${dev:-16}
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git build-essential "postgresql-server-dev-$dev" libpq-dev libgc-dev libncurses-dev libedit-dev libssl-dev libkrb5-dev zlib1g-dev liblz4-dev libzstd-dev libxslt1-dev libselinux1-dev libpam0g-dev libsqlite3-dev >>"$LOGFILE" 2>&1 || fail "installing build dependencies for pgcopydb failed"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git build-essential "postgresql-server-dev-$dev" libpq-dev libgc-dev libncurses-dev libedit-dev libssl-dev libkrb5-dev zlib1g-dev liblz4-dev libzstd-dev libxslt1-dev libselinux1-dev libpam0g-dev libsqlite3-dev libreadline-dev libnuma-dev >>"$LOGFILE" 2>&1 || fail "installing build dependencies for pgcopydb failed"
+  # pgcopydb links every library PostgreSQL itself was built with (pg_config
+  # --libs; PostgreSQL 18 added -lnuma). Name any the linker cannot find
+  # before building, instead of failing at the link step.
+  pgc=/usr/lib/postgresql/$dev/bin/pg_config
+  [[ -x $pgc ]] || pgc=$(command -v pg_config || true)
+  nolib=()
+  for l in $("$pgc" --libs 2>/dev/null | grep -oE -- '-l[A-Za-z0-9_+]+' | sed 's/^-l//' | sort -u); do
+    found=0
+    for d in "$("$pgc" --libdir 2>/dev/null)" "$("$pgc" --pkglibdir 2>/dev/null)"; do
+      [[ -n $d && ( -e $d/lib$l.so || -e $d/lib$l.a ) ]] && found=1
+    done
+    for ext in so a; do [[ $(gcc -print-file-name="lib$l.$ext") == /* ]] && found=1; done
+    [[ $found -eq 1 ]] || nolib+=("$l")
+  done
+  [[ ${#nolib[@]} -eq 0 ]] || fail "building pgcopydb needs development files for: ${nolib[*]} (install the matching lib*-dev packages; pg_config --libs asks for them)"
   src=/usr/local/src/pgcopydb-$PGCOPYDB_BUILD
   rm -rf "$src"
   git clone -q --depth 1 --branch "$PGCOPYDB_TAG" https://github.com/dimitri/pgcopydb "$src" >>"$LOGFILE" 2>&1 || fail "cloning pgcopydb failed"
@@ -305,7 +322,7 @@ else
       arch=$(dpkg --print-architecture)
       file="go$GO_VERSION.linux-$arch.tar.gz"
       # The checksum comes from go.dev's release list over TLS.
-      sum=$(curl -fsSL "https://go.dev/dl/?mode=json&include=all" | jq -r --arg f "$file" '.[].files[] | select(.filename==$f) | .sha256' | head -1)
+      sum=$(curl -fsSL "https://go.dev/dl/?mode=json&include=all" | jq -r --arg f "$file" '.[].files[] | select(.filename==$f) | .sha256' | sed -n 1p)
       [[ -n $sum ]] || fail "could not read the checksum for $file from go.dev"
       curl -fsSL -o /tmp/go.tgz "https://go.dev/dl/$file" || fail "downloading Go failed"
       echo "$sum  /tmp/go.tgz" | sha256sum -c --quiet - || fail "the Go download does not match its checksum"
@@ -359,6 +376,9 @@ mkdir -p /usr/local/lib/upwell
 place "$SELF_DIR/firewall/upwell-firewall" /usr/local/lib/upwell/upwell-firewall 0755 "firewall helper"
 place "$SELF_DIR/firewall/60-upwell-conntrack.conf" /etc/sysctl.d/60-upwell-conntrack.conf 0644 "conntrack setting"
 place "$SELF_DIR/firewall/upwell-modules.conf" /etc/modules-load.d/upwell.conf 0644 "conntrack module at boot"
+# Network diagnostics (D97): packet headers of the cluster connections.
+place "$SELF_DIR/systemd/upwell-netcapture.service" "$UNIT_DIR/upwell-netcapture.service" 0644 "unit upwell-netcapture.service"
+place "$SELF_DIR/netcapture/upwell-netcapture" /usr/local/lib/upwell/upwell-netcapture 0755 "capture helper"
 mkdir -p "$(dirname "$POLKIT")"
 place "$SELF_DIR/polkit/50-upwell.rules" "$POLKIT" 0644 "polkit rule"
 place "$SELF_DIR/logrotate/upwell" "$LOGROTATE" 0644 "log rotation"
@@ -441,6 +461,18 @@ if ! check; then
   systemctl enable --now upwell-firewall.path >>"$LOGFILE" 2>&1 || fail "enabling upwell-firewall.path failed"
   systemctl start upwell-firewall.service >>"$LOGFILE" 2>&1 || fail "upwell-firewall.service failed: journalctl -u upwell-firewall -n 20"
   say "cluster firewall" "$(grep -c '^allowed' "$DATA/firewall/status" 2>/dev/null || echo 0) cluster address(es) allowed"
+fi
+
+# ---------- network diagnostics (D97)
+
+if check; then
+  systemctl is-active upwell-netcapture.service >/dev/null 2>&1 && say "network capture" "unchanged (running)" || would "network capture" "enable and start upwell-netcapture.service"
+else
+  install -d -m 0750 -o upwell -g upwell "$DATA/diag" "$DATA/diag/capture" "$DATA/diag/net"
+  systemctl enable upwell-netcapture.service >>"$LOGFILE" 2>&1 || fail "enabling upwell-netcapture.service failed"
+  # Restarted so a changed helper takes effect; it captures headers only.
+  systemctl restart upwell-netcapture.service >>"$LOGFILE" 2>&1 || fail "upwell-netcapture.service failed: journalctl -u upwell-netcapture -n 20"
+  say "network capture" "running (headers of SYN, FIN, RST, zero-window and ICMP packets to the clusters; $DATA/diag/capture)"
 fi
 
 # ---------- service

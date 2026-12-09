@@ -370,3 +370,349 @@ Part 1, scenarios 6 and 7. After a source failover the new primary has no logica
 - If it is missing, or its `wal_status` is lost, the database goes to Restart required (class `slot_lost`) with "The replication slot ... no longer exists / has lost the WAL it needs on the source ... restart this database from zero". A critical `slot_lost` event is recorded, and nothing is launched.
 - If the read itself fails, the resume fails with that error. It never launches unchecked.
 Tests: `TestP1SourceSlotGone` (the slot dropped while the database is stopped, then resumed) failed before with state "failed (permanent)" under both plugins, and now ends in Restart required naming the missing slot. `TestP1SlotWALLost` (`max_slot_wal_keep_size` 64 MB, WAL pushed past it with the database stopped, `wal_status` lost) ends in Restart required naming the lost WAL, under both plugins. Its first run was a test error (`ALTER SYSTEM` inside a multi-statement `-c`), so it had no "before" result.
+
+## D96. The installer installs every library PostgreSQL 18's build links
+On the droplet (2026-10-14 21:23) `install.sh` failed to build pgcopydb 0.18+upwell.2 at the link step: `cannot find -lreadline`. pgcopydb links the libraries in `pg_config --libs` of the PostgreSQL server headers it builds against, and PostgreSQL 18 from PGDG asks for `-lreadline` and `-lnuma`. Neither development package was in the build dependencies; the local test builds used PostgreSQL 16 headers on a machine that already had `libreadline-dev`. The installer now installs `libreadline-dev` and `libnuma-dev`. Before cloning it also checks that each library `pg_config --libs` names can be found, in PostgreSQL's own library directories or the linker's. A missing one stops the install with its name, instead of failing after the compile. Nothing is swapped on a failed build: the running engine stays as it was. Not reproduced here: the PGDG repository is blocked by this environment's network policy. The check was exercised against the local PostgreSQL 16 and 18 `pg_config`, and finds nothing missing on either.
+
+## D97. Network diagnostics say what closed a connection, in the support bundle
+The droplet (2026-10-14, bundle `upwell-support-mfqv4x-20261014T221917Z`) runs engine `0.18+upwell.2` against a new Advanced target. Base copies of `migration_poc` kept failing 2.5 to 6 minutes in, with "[TARGET 0] SSL error: unexpected eof while reading" on one COPY connection, while the target's server kept running. The operator saw it more often after the last install. An EOF means a close (FIN) or end of stream reached the droplet from the target's side. A timeout on the droplet's side, including the new `tcp_user_timeout` (D90), would read "Connection timed out" instead. Preflight shows that the target sees these connections coming from 10.222.0.231, not from the droplet, so a proxy terminates them. During one copy even a new connection to the target timed out. Nothing on the droplet recorded what closed the connection. Now three sources record it:
+- **Socket samples** (in Upwell, unprivileged, setting `network_diagnostics`, on by default): every 5 s, `ss -tino` for each connection to a cluster address. That covers state (including CLOSE-WAIT, meaning the other end closed), queues, rtt, retransmits, unacked segments, time since the last send, receive and ack, the peer's window, and bytes. Also the kernel's TCP, IP, ICMP and conntrack counters (`/proc/net/snmp`, `netstat`, `stat/nf_conntrack`). The last 30 minutes are kept in memory, and every sample goes to `diag/net/sockets.jsonl` (3 × 20 MB).
+- **Packet headers** (a root unit, `upwell-netcapture.service`, like the firewall helper of D88): tcpdump on every interface, for the cluster addresses Upwell lists. It captures TCP SYN, FIN and RST, zero-window packets, ICMP to or from those addresses, and ICMP unreachable and time exceeded from anywhere. Headers only (128 bytes, so no COPY data), in 5-minute `.pcap` files (the names Ubuntu's AppArmor profile lets tcpdump write), pruned beyond 200 MB or 48 hours. It drops to the upwell user after opening the interface and restarts with a new filter when the list changes.
+- **An incident report** whenever a connection closes under the engine, written about 6 s after the failure into `diag/incident-<time>-<migration>-<database>.txt`, with an event that carries its verdict. It contains the captured packets from 3 minutes before. For each connection it says who sent the first FIN or RST, preferring connections open 10 s or more (Upwell's own short checks close from the droplet's side). It compares that packet's TTL with the peer's handshake packets: a different hop count points at a device on the path injecting it. It adds the socket samples (CLOSE-WAIT, zero window, silence, unacked data), the counters that changed (`TCPAbortOnTimeout` means this droplet's kernel gave up; conntrack invalid or drop; established resets), and the kernel log lines for those addresses (ufw blocks, conntrack). Last, it lists the engine sessions the cluster still has in `pg_stat_activity`: a session the server still lists after the droplet saw the close was not ended by PostgreSQL.
+The support bundle adds `network/`: this migration's incident reports, the socket samples (last 4 MB), the capture unit's status, and the last 48 hours of capture files (up to 40 MB, not redacted: headers only). `install.sh` installs `iproute2` and `tcpdump` and starts the unit; uninstall removes it.
+Tests: `internal/netdiag` parses `ss` output, `/proc` counters and two real captures. One was made with plain `tcpdump` and one by the helper on every interface; in both the server ended one session and the client the other. The verdict names the server's FIN, the matching TTL, and a changed TTL. `TestNetworkIncidentOnClosedConnection` runs the helper as root against the local target and ends the target's COPY session mid-copy. The incident event names the target's address as the side that closed first, and the bundle holds the report, the capture file and the samples. Found while testing: the address list skipped loopback addresses (right for firewall rules, wrong here), and a migration created after the sampler started was not watched for 2 minutes (now 30 s, and every tick while nothing is watched).
+
+Downloads have their own names: log downloads are `upwell-logs-<migration>-<database>-<level>-<UTC time>-to<newest line>.jsonl` (the viewer's "download loaded lines" too). Reports are `upwell-report-<migration>-<time>`, and the audit trail `upwell-audit-<time>.jsonl`, instead of the same `upwell-logs.jsonl` every time.
+
+## D98. The droplet ended the target connection itself, after 120 s without an acknowledgement; the limit is now a setting (600 s by default)
+The first bundle with network diagnostics (`upwell-support-mfqv4x-20261015T142243Z`, Upwell dc883a1) shows what ended `migration_poc`'s copy at 14:21:30. It overturns the reading in D97 that the target's proxy closed the connections:
+- The target's address sent no FIN or RST. All 59 connections that closed in the window were closed first by the droplet.
+- COPY connection 192.0.2.10:51326 (the droplet's address, replaced here) stopped being acknowledged at 14:19:28: `bytes_acked` stayed at 875,360,978 while 366 segments were outstanding and the retransmission backoff climbed from 3 to 9. At 14:21:28, exactly 120 s later, it was gone, and the kernel counted one `TCPAbortOnTimeout`. That is the `tcp_user_timeout=120000` that D90 added to the engine's connections. pgcopydb then failed with "SSL error: unexpected eof while reading".
+- The target still listed every engine session afterwards, including the stalled `copy public.stock2`, active and waiting for data. The sessions came through two proxy addresses, 10.222.0.231 and 10.222.1.13. Neither PostgreSQL nor the proxy closed anything.
+- The path loses packets heavily: 1,073,790 segments retransmitted in 12 minutes, and 157 SYNs resent (new connections needed a second or third try). Nine other stalls of 10 to 25 s with no acknowledgement at all recovered by themselves. The droplet dropped nothing itself (no conntrack invalid or dropped packets, no ufw blocks). The target used a public address, so the traffic left the VPC (preflight warns of this). The target's side also advertised a zero window early on (it was full), which is ordinary backpressure.
+- So the stalls are on the path or at the target's load balancer. The droplet's own 120 s limit, added in D90 to notice dead connections sooner, turned a long stall into a failed copy. That is why failures became more frequent after that install.
+
+Changes:
+- **`engine_tcp_user_timeout_seconds`** (per migration, default 600, 0 = the kernel's own limit of about 15 minutes) replaces the fixed 120 s. Ten minutes rides out the stalls seen, and still notices a dead connection well before the kernel's default. It takes effect at the next launch or resume.
+- **The incident verdict reads the stall pattern.** From every sample it finds connections whose data stopped being acknowledged, how long that lasted, and whether they recovered or disappeared. A connection that disappeared while stalled is reported as ended by this droplet after the configured limit, not closed by the other end. It also reports the retransmission rate (segments retransmitted against segments sent, with `Tcp.OutSegs` now recorded) and SYN retransmissions. It reports silence only on idle connections: the "received nothing for 10m22s" of the first report was a busy COPY connection, which never receives data.
+- **Interface and queue drops** (`ip -s link`, `tc -s qdisc`) are sampled with the other counters, and the verdict says whether the droplet dropped any packet itself. Packets on the droplet pass an `ifb0` device, which traffic shaping uses.
+Tests: `TestStallVerdictFromDroplet` replays the droplet's samples (addresses replaced): connection 51326 stopped being acknowledged at 14:19:28 and was "ended here, not closed by the other end", and 9 other stalls recovered by themselves. `TestEngineURIUserTimeout` checks the URI with 600 s and with 0. `TestNetworkIncidentOnClosedConnection` passes with the new counters.
+Recommended on the droplet: use the target's private hostname, so the copy stays in the VPC and avoids the lossy public path (preflight's `network_path` warning). If that is not possible, lower `table_jobs` (fewer parallel flows into the same load balancer). Give DigitalOcean the timestamps (stall 14:19:28 to 14:21:28 UTC on 2026-10-15, target 68.183.250.113:5432) with the loss figures.
+
+## D99. pgcopydb creates a table's constraints after iterating its indexes (build 0.18+upwell.3)
+After the D98 install (bundle `upwell-support-mfqv4x-20261015T195619Z`), the base copy of `migration_poc` failed four times in a row: at 15:14, 15:27, 17:30 and 17:50 UTC, each 8 to 20 minutes in. Every time the error was "Failed to execute statement: update summary set done_time_epoch = $1, duration = $2 where pid = $3 and conoid = $4 … [SQLite 5: database is locked] … Failed to iterate over list of indexes … Failed to create constraints for table public.<table>". Every time, no pgcopydb process logged anything for about 130 s first, not even the WAL stream process that otherwise reports every 10 s. The source then dropped the frozen stream ("could not receive data from WAL stream: SSL connection has been closed unexpectedly"). No network incident was involved this time.
+- **Cause, in pgcopydb.** `copydb_create_constraints` created each constraint from inside `catalog_iter_s_index_table`, the catalog iteration over the table's indexes. That iteration holds the catalog semaphore and an open SQLite read for as long as `ALTER TABLE … ADD CONSTRAINT` runs on the target, and the hook writes the summary (`summary_add_constraint`, then `summary_finish_constraint`) from inside the loop. When the ALTER takes longer than the catalog's busy wait (2 minutes since upwell-2, D87), the summary update fails and so does the whole base copy. A primary key on a large table through the slow path to this target easily takes that long. D87's longer wait only moved the failure from 5 s to 2 minutes; it was the same failure. pgcopydb's main branch has the same code.
+- **The fix** (`deploy/pgcopydb/0003-create-constraints-after-the-index-iteration.patch`): the iteration only collects the table's index OIDs. The constraints are created after it, each index read back with `catalog_lookup_s_index`. This is the pattern `copydb_queue_table_indexes` already follows ("now that we are no longer holding the catalog lock"). The build is now `0.18+upwell.3`. The three patches apply in order to a clean v0.18. Builds from upwell.1 on still pass the data-safety check (`engine_commit_order`); `install.sh` rebuilds an older engine when no engine unit runs.
+- **Test:** `TestSlowConstraintDoesNotStallCopy` holds an ACCESS SHARE lock on the target's `orders` table from the moment one of its indexes is built. Its COPY and CREATE INDEX proceed and its ADD CONSTRAINT waits. It checks that `items` still gets its primary key meanwhile, holds the lock 150 s (longer than the catalog's wait), then requires In sync. With `0.18+upwell.2` the copy failed with the droplet's exact error ("update summary … conoid … database is locked … Failed to create index"). With `0.18+upwell.3` it reached In sync. The first version of the test took the lock as soon as the table existed; that blocked pgcopydb's TRUNCATE before COPY and tested nothing, and it was corrected before the before/after runs.
+
+## D100. A started migration's connections can change, within limits
+The operator asked whether the source or target connection can be edited after a migration starts, and for limits on when: never under a live migration. Until now the API refused every change once a migration started (`frozen`), the wizard was the only editor, and the migration page had none. That left no way to rotate a password, or to move to the target's private hostname as D98 recommends, without a new migration. Now `PUT /migrations/{id}/connections/{kind}` (and a **Connections** dialog on the migration page) applies these rules (`internal/orch/connchange.go`):
+- **Before the start:** any change, as before.
+- **A new password alone** (same host, port, user, database, TLS mode and CA): at any time, but only after Upwell connects with it (`conn_test_failed` otherwise, and the old one stays). Running engines keep their sessions; their next connection uses the new password.
+- **The target's storage size alone:** at any time. Only the disk-space check uses it.
+- **Anything else** (host, port, user, maintenance database, TLS mode, CA) changes where Upwell connects. That is allowed only with no cutover in progress and no engine running for any included database: neither a running state nor an active unit (`conn_busy`, with the running databases named). The new address must also reach the same cluster (`conn_other_cluster` otherwise). Same cluster means the same server start time, version, and oid and name of every database. If the old address can no longer be reached, the new one must hold this migration's replication slot (source) or origin (target). This covers the private hostname for the public one, a connection pool in front of the cluster, or a new address after a failover. Moving to another cluster would strand the slot on the old source, or the copied data on the old target; that needs a new migration.
+- **Never after an abort, a clean up or a verdict** (`conn_frozen`).
+The check and the change run under the migration's lock, so no launch or resume can start in between. Every change after the start is audited with the old and new endpoint, raises a `connection_changed` warning event, and resyncs the firewall rules (D88) for the new address.
+
+Found by the test: pgcopydb records each database's bare source and target URIs (`user@host:port/dbname`) in its catalog (`schema/source.db`, table `setup`) and refuses to resume with others ("Catalogs … have been setup for Postgres source … and current source is …"). An address change therefore also has to update that record. The engine's new optional `Retarget` does it once the checks pass. It replaces only the user, host and port, keeping the rest of pgcopydb's recorded form, and touches nothing for a database whose engine never ran. If it fails, the old connection is put back and the change is refused (`conn_engine`). The clean up uses the same record, so it works after a change too.
+
+Also fixed: the wizard saved a connection only when a password was typed, so a host change on its own was silently dropped; and it never prefilled the stored CA certificate, so saving again under verify-full lost it.
+
+Tests: `TestConnectionChangeRules` covers these cases:
+- While streaming, an address change of either connection (even to the same cluster through `localhost`) is refused with `conn_busy`.
+- A wrong password is refused with `conn_test_failed`; the right one and a storage change are accepted, and the stream stays In sync.
+- With the database stopped, the target moves to a PgBouncer in front of the same cluster and the source to `localhost`.
+- A PostgreSQL 18 cluster is refused as `conn_other_cluster`.
+- After the resume, a new source row reaches the target and PgBouncer's log shows the engine connecting through it.
+- Events and audit are recorded, the clean up leaves nothing behind, and any change afterwards is `conn_frozen`.
+
+Before the change, the test failed at its first assertion: every change was `frozen`. Before `Retarget`, the resume failed with pgcopydb's catalog error. `TestRetarget` checks the catalog rewrite on its own. The browser test "connections: only a password can change while engines run" opens the dialog on the streaming e2e migration. It checks that an address change is blocked with the running database named, and that a wrong password comes back refused.
+While writing the test: a single row written to an otherwise idle stream reached the target after about 72 s, with or without a stop and resume. pgcopydb's apply waits on an idle stream. That is not a loss (the cutover sets its own end position), but it is why the test waits 3 minutes.
+
+## D101. The engine's connections send keepalives; the support bundle keeps only the network data that explains this migration's failures
+The 300 GB migration on the droplet (`mpaahv`, bundle `upwell-support-mpaahv-20261016T024631Z`, private hostnames on both sides, engine `0.18+upwell.3`) failed at 02:09:57 UTC on 16 October. That was 20 minutes into the base copy of `migration_db` (240 GB, 91 tables, 141 indexes). Both CREATE INDEX connections died in the same second with "could not receive data from server: Connection timed out", on the two indexes of `public.stock7`. What the bundle shows:
+- **Idle connections.** pgcopydb's two CREATE INDEX workers open their target connection when the copy starts, then wait for the first table to finish (`indexes.c`, `copydb_index_worker`). That took 9 m 40 s here. The socket samples show both connections with no byte sent or received from 01:50:16 to 01:59:57, and a keepalive timer of **119 minutes**: the kernel default.
+- **No acknowledgement.** At 01:59:57 both sent their CREATE INDEX (93 and 106 bytes). Not one byte was acknowledged again: `bytes_acked` stayed at 1362 while the retransmission backoff climbed to 13. At 02:09:57, exactly the 600 s `engine_tcp_user_timeout_seconds`, the kernel gave up.
+- **Reflected RSTs.** Every retransmission came back as an RST from the target's address. Each carried this droplet's own sequence number (518678486 = SYN 518677124 + 1362), its 106-byte TLS record and its timestamp, with source and destination swapped. Its TTL was 63, against 61 on the target's handshake: two hops nearer, next to the droplet. The target never sent them. A stateful device on the path (VPC gateway, cloud firewall or NAT) had forgotten both connections during their silence and bounced the next packets. The kernel ignored the RSTs because their sequence numbers were outside its window, so the connections hung until the user timeout. The COPY connections, busy throughout, were unaffected.
+- **Why no keepalives.** pgcopydb defines keepalive defaults (`keepalives_idle=10`, `interval=10`, `count=60`, `copydb.c` `connStringDefaults`). It merges them only into the scrubbed URI it logs (`parse_and_scrub_connection_string`), not into the URI its workers connect with. So every pgcopydb connection used the kernel's 2-hour keepalive. The last migration succeeded because its first tables finished within 1.5 minutes. The bigger the tables, the longer the index workers sit silent.
+
+Changes:
+- **The engine URI carries `keepalives=1&keepalives_idle=10&keepalives_interval=10&keepalives_count=60`** (`pg.EngineURI`, unless already set). Every connection pgcopydb, pg_dump and pg_restore open now probes an idle peer every 10 s, which keeps the path's state for it alive. With a TCP_USER_TIMEOUT the kernel gives up on unanswered probes after it; without one, after 60 probes. `TestEngineConnectionsKeepAlive` reads the keepalive timer of every idle pgcopydb socket with `ss`. Before the change it found 119 min, as on the droplet; after it, at most 10 s.
+- **A lost connection is recognised when libpq leaves out the side.** The timeout lines carried no `[TARGET]` prefix; only the next line (`[TARGET 0] connection pointer is NULL`) did. So no incident report was written, and the reason read only "Failed to get async query results". The side-less error is now attributed by the next prefixed line. The reason names the CREATE INDEX it was running ("while creating index fkey_stock_27 on public.stock7"). `TestRootCauseOfIndexConnectionTimeout` replays the droplet's lines.
+- **The incident verdict recognises a reflected RST:** one from the peer's address whose sequence number continues this droplet's numbering, not the peer's (the report's tcpdump now runs with `-S`). It is reported as bounced by a device on the path, never as the cluster closing the connection. The first version compared against both ISNs with a fixed distance and misread one connection, whose peer ISN wrapped near ours; the nearer ISN now decides. A connection that stalled after being idle for a minute or more is reported with that idle time and what it means. `TestIdleThenReflectedRST` replays the droplet's packets and samples, addresses replaced.
+
+The operator also found the bundle's network section too big: 111 capture files (41 MB) and 4 MB of samples. That is every cluster of every migration on the droplet, for 48 hours. Two thirds of the packets (276,000) were this droplet's own zero-window ACKs, sent whenever a COPY from the source outpaced the target; another 110,000 were Upwell's own short checks to every address.
+- **The capture** (`upwell-netcapture`) keeps zero-window packets only from the clusters. Applied to the droplet's files, that leaves 9 MB of the 41.
+- **The bundle** keeps, by default, only:
+  - windows from 15 minutes before to 5 minutes after each failure of this migration in the last 48 hours (critical or error events, network incidents), plus the last 15 minutes;
+  - only this migration's source and target addresses: captures filtered with tcpdump, which needs no privileges to read and write capture files; samples reduced to those sockets;
+  - at most 15 MB of captures and 4 MB of samples, newest first.
+  `network/README.txt` lists the windows and addresses. On the droplet's data this is 3.1 MB of captures and 2.5 MB of samples instead of 45.5 MB, and it still holds every reflected RST. The bundle dialog offers the old selection (`?network=full`, every cluster, 48 hours, up to 40 MB) and `?network=none` (incident reports only).
+- **The download is streamed:** the archive is compressed straight into the response instead of being built in memory first.
+Tests: `TestNetWindows`, `TestSelectAndFilterCaptures` (with a real capture, the migration's packets kept and another cluster's dropped), `TestSelectSamples`; `TestNetworkIncidentOnClosedConnection` still finds the incident, a capture file and the samples in the bundle.
+
+## D102. Events page, search and filter; each base copy's duration is recorded; a catch-up estimate
+The operator asked how long the 300 GB base copy took, and for an Events tab they could page, search and read: 500 events in one list, with long messages running across the screen.
+- **Base copy duration.** The `base_copy_done` event now reads "Base copy of migration_db finished in 54m52s (308.0 GiB on the source, about 95.9 MiB/s); streaming changes". It records `duration_ms` and `source_bytes` in its data. The duration runs from the latest launch that started the copy (a base copy restarts, it never resumes) to the moment the engine enables the apply. The migration view carries `base_copy_ms` for each database, and the Events tab opens with a "Base copy" table: size, time taken and average rate. On the droplet, before this change, `migration_db` took 54 min 52 s (04:47:30 to 05:42:22 on 16 October; pgcopydb: 207 GB of COPY over 4 workers, 49 min 27 s for copy, indexes, constraints and vacuum).
+- **Events API.** `GET …/events` (and the global `/api/v1/events`) take:
+  - `q` (case-insensitive search of the message, kind and database; `%` and `_` are taken literally);
+  - `severity`, `database` and `type` (each may list several values, comma-separated);
+  - `offset` for paging; the number of matches is returned in `X-Total-Count`.
+  The response body is unchanged.
+- **Events tab.** A search box, severity and database filters, a page size (25 to 200) and a pager (newest, newer, older, oldest; "1–50 of 312"). Events show as a table of time, severity, database, kind and message. A message longer than 220 characters folds to two lines with Show more, here and in the overview's recent events.
+- **Catch-up estimate.** The overview's backlog tile says how fast the worst database's backlog drains, from its trend over 15 minutes ("Draining 512 KiB/s: about 3d 4h"), or that it grows. When catching up would take more than twice that database's last base copy (and over an hour), or when the backlog grows, a callout says so. It also says that restarting from zero would likely be faster, and that a new copy falls behind again if the source keeps writing at that rate.
+Tests: `TestBaseCopyDoneMessage`, `TestEventsPagingAndSearch` (pages, totals, combined filters, a literal `%`), `TestHappyPath` (the event's duration and `base_copy_ms`).
+
+## D103. The change apply no longer waits 100 ms per transaction or rescans its files (build 0.18+upwell.4)
+During a one-hour sysbench TPC-C run on the droplet's source (16 threads, about 250 transactions a second, 300 warehouses), the source wrote about 38 MB/s of WAL, 137 GB in all. Upwell's backlog for `migration_db` reached 137 GB, and after the load stopped it drained at about 0.5 MB/s: about 76 hours. In the bundle (`upwell-support-mpaahv-20261016T174927Z`):
+- The receive process read the replication stream at 30 to 40 KB/s, with 60 to 200 KB waiting unread in its socket buffer: pgcopydb, not the source or the network, was the limit.
+- The apply kept up with the receive.
+Locally, pgbench (8 clients, about 3,000 transactions a second) reproduced it: the apply ran at 5 to 7 transactions a second, which is finding F11. Traces of each process found four causes, all in pgcopydb 0.18:
+- **A 100 ms wait before every transaction.** The apply loop's `select()` on the "receive done" pipe used a 100 ms timeout on every iteration, not only when idle, and each iteration applies one transaction. That alone caps the apply at about ten transactions a second.
+- **Each "next transaction" lookup scanned the rest of the file.** In `output.db`, the query (from patch 0001) took the union of every COMMIT after the cursor, sorted it and kept one row: 28 ms a lookup on a file of 130,000 messages. In `replay.db` it filtered on `endlsn`, which had no index: 8.6 ms on 6,000 transactions. The cost grows with the backlog, so draining it is quadratic.
+- **An fsync for every decoded message, twice.** Every message was inserted into `output.db`, then its transformed form into `replay.db`, each in its own SQLite transaction with `synchronous = FULL`. In 20 s the receive process made 17,184 fsyncs. That is cheap on this machine's disk (49 µs each), but on a droplet's disk it is likely what held the receive to a few hundred messages a second.
+- **The receive process ignores SIGTERM**, as F3 already noted. This is not a performance problem; it is why stopping an engine needs the unit's kill.
+Patch `0004-apply-without-waiting-and-cdc-files-without-fsync.patch`:
+- The apply waits up to 100 ms only after a pass that found nothing to apply or transform. With work waiting it polls the pipe without waiting.
+- Each lookup takes the first row of each branch in index order, then the smallest of those. That is the same row as before: `same rows: True` on real files for both queries; 0.18 ms and under 0.05 ms per lookup. `replay(action, endlsn)` gets an index, created on open (`if not exists`), so files written by an older build get it on the first restart.
+- The CDC files (`output`, `replay`) use `synchronous = NORMAL`. That is safe because they are not the durable record. On restart pgcopydb streams again from the replication slot, which only advances to what the apply has committed on the target. In WAL mode, NORMAL keeps the file consistent; a power loss can only lose the last commits, which the slot sends again.
+Result, same machine and workload (pgbench, 8 clients, 10 s, 18,819 transactions): **204 transactions a second applied** with upwell.4, against 5 to 7 with upwell.3, with the same rows on both sides. A 20-second load (31,244 transactions) applied at 154 a second: a larger backlog still costs more, so there is room for further work. With upwell.4, these pass: `TestOverlappingTransactionsReachTarget`, `TestP1LargeTransactions` and `TestP1WritersUnderBothPlugins` (both plugins), `TestResumeEndsStaleApplySession`, `TestRestartWithLeftoverEngineSession` and `TestHappyPath`. Preflight's new `engine_apply_rate` check warns about builds before upwell.4 (`TestEngineApplyUnthrottled`). `install.sh` rebuilds the engine when no engine unit runs.
+What it means for the droplet: the backlog left over from the TPC-C run should drain much faster once the engine is rebuilt and `migration_db` restarted. A sustained TPC-C load is still at or above what one apply process can do (about 7,500 row changes a second at 250 transactions a second), so heavy write loads should pause before the cutover. When catching up would take far longer than a base copy, Restart from zero (D102 shows both numbers).
+
+## D104. Start from the migration page once preflight passed
+The operator left the preflight page while it ran (about a minute) and came back to a "Continue setup" button that opened the setup at its first step, with no hint that only Start was left. Now:
+- **Start button.** When preflight passed (`preflight_ok`, the latest run done and `can_start`), the migration's header shows **Start migration**. Its dialog states the preflight result (checks, warnings, blockers, accepted), the databases and size. It asks for the warning review when there are warnings, then starts. For an offline migration it opens the plan review, which asks to confirm or freeze writes.
+- **Wizard resume.** "Continue setup" is "Review setup" once preflight passed. The wizard opened without a step now resumes at the plan review when preflight passed, else at the first step still to do (never past preflight).
+The server's start rules are unchanged: the button only saves the walk through the setup.
+
+## D105. Run a migration again in place; the run history
+The operator re-tests the same pair of clusters repeatedly. After a cutover the only way to migrate again was to clean up, delete, and define a new migration from scratch: permission record, both connections, databases and options. Now:
+- **Run again** (migration header; `POST /migrations/{id}/rerun`, Operator, type the name) runs as an operation with these steps:
+  1. Record the finished run in the history.
+  2. Stop the engines and undo a write freeze.
+  3. For each database, remove the replication slot, publication, origin, heartbeat objects and work directory (the engine's clean up, without deleting the stored passwords).
+  4. Reset the target database (unless "keep the target databases" is ticked).
+  5. Return the migration to its definition: flags cleared (copied roles stay copied), `started_at` and the settings snapshot cleared, every database back to Pending.
+
+  The databases and options can change again, and preflight and Start run it anew. Events and logs of earlier runs are kept.
+- **Safeguards:**
+  - Refused once applications were marked as switched to the target (its databases are live), during a cutover, or while a clean up runs.
+  - Stops at the first failed step, saying where.
+  - A target database is dropped only when everything in it came from the source (`resetTargetDB`, as for Restart from zero); otherwise only the source's tables are dropped, so objects created on the target by anything else survive.
+  - After a clean up the stored passwords are gone; the error says to enter them again.
+- **Run history** (left rail, `GET /api/v1/runs`). A run is recorded at its verdict, at an abort, and when Run again replaces it, keyed by the run's start, so a NO-GO later turned GO updates the same entry. Each card's headline tells the story: outcome, duration, data, base copy time and rate, write pause. It also shows the average and peak apply rate, the average source WAL rate, the peak backlog and lag, critical and warning events, and per database the size, tables, base copy, rate, engine launches and verdict. The report is stored as it was at that moment (`GET /api/v1/runs/{id}/report`, HTML or Markdown). Runs survive the migration's deletion; an Operator can delete one (audited). Store migration 0014 adds the `runs` table.
+- **The report** opens with the same story: a headline sentence, a grid of eight figures, a contents line, and a per-database Performance table, in HTML and Markdown. The layout is refreshed, with print rules.
+Tests: `TestRerunInPlace`:
+- A migration reaches GO.
+- Run again is refused while applications are marked switched.
+- After the run again: no slot or origin is left, the target database is gone (including a row written on it), and the database is Pending.
+- The history holds the GO run with its base copy time and a stored report.
+- The selection gains a second database, and the second run reaches GO with identical counts.
+- The history holds two runs, numbered.
+Also `TestReportHeadline`.
+
+## D106. The next-transaction lookups are indexed (build 0.18+upwell.5); D103's figure came from a build that did not ship
+After installing upwell.4, the operator saw almost no change: 16 TPC-C threads for 19 minutes left the target 18½ minutes behind. The patch `0004` that shipped held only two of D103's fixes: the 100 ms wait, and `synchronous = NORMAL`. The rewritten lookup queries and the `replay(action, endlsn)` index were made after that patch file was written. The binary measured in D103 had them; the droplet's build did not. With the three per-transaction scans left in (the next COMMIT in `output.db`, the next BEGIN in `replay.db`, and the transaction's messages), each transaction cost tens of milliseconds on files the size of the droplet's: no better than before.
+
+Profiling upwell.4-with-the-lookups locally under a 30-second pgbench load found the last scan. The transform reads each transaction's messages with `xid = $1 and id >= $2 order by id`. The only index with `xid` led with `action`, so SQLite walked the file from the transaction's BEGIN to its end: 20.7 ms a transaction on a file of 130,000 messages. Every sampled read was under `ld_store_iter_output`.
+
+Patch `0005-indexed-next-transaction-lookups.patch` (build `0.18+upwell.5`):
+- the rewritten lookups from D103 (each branch takes its first row in index order);
+- the `replay(action, endlsn)` index;
+- an `output(xid)` index (SQLite appends the row id, so `xid = ? and id >= ?` is a range): 0.014 ms a transaction, same rows.
+
+Both indexes are created on open, so the droplet's existing CDC files get them at the first start of the new engine. The installer rebuilds because the version changed. Patch 0004 is kept exactly as shipped, and the five patches apply in order to a clean v0.18 and reproduce the tested source exactly. Preflight's `engine_apply_rate` now warns about every build before upwell.5.
+
+Result, pgbench 8 clients for 30 s (68,155 transactions): **372 transactions a second applied**, against 154 with the lookups alone and 5–7 with upwell.3. The apply now spends its time writing its own files and talking to the target, not scanning.
+
+With upwell.5 these pass: `TestOverlappingTransactionsReachTarget`, `TestP1LargeTransactions` and `TestP1WritersUnderBothPlugins` (both plugins), `TestResumeEndsStaleApplySession`, `TestRestartWithLeftoverEngineSession`, `TestHappyPath`, `TestRerunInPlace` and `TestEngineConnectionsKeepAlive`. The last failed once because it matched the engine's process name exactly and the test binary was named `pgcopydb-upwell5`; it now matches the prefix.
+
+Still ahead for a sustained TPC-C load (about 250 transactions and 7,500 row changes a second): one apply process sends one statement at a time and waits for each reply. On a VPC round trip of about 0.5 ms that alone allows only a few thousand statements a second. The next step would be libpq pipeline mode inside each transaction. It needs the droplet's numbers with upwell.5 first.
+
+## D107. CDC progress in the logs; the Logs tab pages
+- Once a minute, each streaming database logs (component `cdc`): "CDC last 1m0s: received 1.2 MiB/s, applied 1.1 MiB/s of source WAL; backlog 2.1 GiB (shrinking 96 KiB/s, about 6h12m to drain); Catching up". The Logs tab can be filtered to that component.
+- The migration's Logs tab offers **Live tail** (as before) and **Pages**: newest first, page sizes of 50 to 500, newest/newer/older/oldest, a total count, and the same filters. Long lines fold to two lines. The logs API takes `paged=1` and `offset` and returns `X-Total-Count`.
+- Events are already kept for a migration's whole life (deleted only with it). Logs older than `log_retention_days` (30) are pruned only for cleaned-up migrations. Run again keeps both.
+Tests: `TestLogsPaged`.
+
+## D108. The apply confirms what the target committed (build 0.18+upwell.6); a pooler's kept session no longer holds the origin
+The droplet, m33hv5, 2026-10-17. Two days into CDC, migration_db's apply failed with `cannot allocate memory for output buffer`. The next five resumes failed: first "replication origin with ID 1 is already active for PID 257476", then "cannot setup replication origin when one is already setup". Upwell then stopped retrying. Three faults, two of them in pgcopydb 0.18 itself.
+
+**1. The apply never read the target's answers (data safety).** The apply connection runs in libpq pipeline mode, non-blocking, and the SQLite-based apply of 0.18 never sends a Sync or reads a result. Three consequences:
+- A statement the target refuses is never seen. After an error the server ignores everything until a Sync, so the target silently stops applying.
+- The send buffer holds everything the target has not read yet. On the droplet the target fell behind and the buffer reached libpq's 2 GB limit.
+- `sentinel.replay_lsn` advanced with what had only been queued. The receive process reports it to the source as flushed. When the apply died, the source slot had been confirmed to 17C/A755A5A0 and the sentinel said 17C/E0106828, but the target's replication origin, which is the truth, was at 17C/5AEC10E8. The changes in between were only in the CDC file 0000017A. The engine's own cleanup deleted that file at the next start, because the sentinel said it was applied.
+
+`TestApplyErrorStopsProgress` shows it on upwell.5: a duplicate key on the target, and the slot is confirmed past it with none of the 50 later rows on the target. That is silent loss. Upwell's verification at cutover would catch it as a count difference, and it held migration_db as Failed, but the engine must not report progress it has not made.
+
+Patch `0006-confirm-the-apply-pipeline-and-publish-only-durable-progress.patch`:
+- The pipeline is synced every 1,000 statements, 64 MB or 500 ms, inside large transactions too, and always before a keepalive, at endpos, and when the replay is drained. Any error stops the apply with the target's message. Upwell shows it, for example `[23505] ERROR: duplicate key value violates unique constraint "orders_pkey"`.
+- replay_lsn is published only after the target has answered everything queued, and only once `pg_replication_origin_progress(origin, true)` has durably reached the last COMMIT. That is at most one query per sync. Until then the last confirmed position stays.
+- Once the conflict was resolved, the resumed engine applied every row.
+- `TestApplyQueueBoundedMemory` holds the target with a lock while 380 MB arrives in 30 transactions. upwell.5 grew by 384 MiB; upwell.6 grows by 21 MiB.
+- One large transaction is still held in memory once by the transform: 380 MB in a single transaction cost about 400 MiB. That is bounded by the largest transaction, not the backlog.
+- D106 was wrong to say the apply waits for each statement's reply. It never waited, and that was the bug.
+
+**2. The CDC files opened with no busy timeout.** The receive and apply processes share the CDC files. A statement that met the other one's write failed at once with "database is locked", and the engine with it: for example the `create index if not exists` on a CDC file the receive process writes (D106), seen in one run of `TestResumeEndsStaleApplySession`. Patch `0007-wait-for-busy-sqlite-files.patch` sets a two-minute busy timeout on the output and replay files. `TestEngineWaitsForCDCFileLock` holds a write lock on the replay file for 8 s during a resume. It needed one automatic retry before the patch and none after.
+
+A first version set the timeout on every catalog. Then the end-of-follow sequence step of `TestP1CutoverRestartAtEveryStep/pgoutput/writers` waited out the full two minutes on `source.db` in one run of three, and the cutover's drain timed out (NO-GO, safely). `source.db` keeps its own semaphore and retries (upwell.2); the droplet's "Failed to delete cdc_files row 2: database is locked" on it was only a warning. With the narrower patch the subtest passed 5 of 5.
+
+**3. A pooler kept the origin.** The droplet's target connects through a proxy, with session pooling (preflight warned that `client_addr` was not the droplet). When an engine stops, the pooler keeps its server session for the next client. `DISCARD ALL` does not release a replication origin, and the session has lost its application name, so D89's clean-up of `pgcopydb[…]` sessions cannot see it. The next apply then gets either another server session ("already active for PID p") or that same one ("already setup"). `TestResumeFreesOriginHeldThroughPooler` (PgBouncer in session mode) shows a clean stop is enough to cause it.
+
+Before each engine start, `pg.ReleaseOrigin` connects as the engine does and tries to set up the origin:
+- "already setup": it resets the origin in that pooled session;
+- "already active for PID p": it ends p, only if p is this user's session in this database;
+- otherwise it resets the origin it took.
+
+This repeats up to ten times. Event `origin_released` says what was done. The engine's cleanup does the same before dropping the origin.
+
+**4. Changes gone means restart.** When the apply cannot open the CDC file its origin points into, and that file no longer exists, the class is `changes_lost`. The database goes to Restart required with an explanation and the event `changes_lost`. It no longer retries five times. Test: `TestClassify`.
+
+**For m33hv5's migration_db:** the changes between 17C/5AEC10E8 and 17C/A755A5A0 exist nowhere any more: not on the target, not in the slot, not in a file. That database must restart from zero (Restart from zero, or Run again) after installing upwell.6. Nothing was applied out of order or skipped silently into a GO: it was held as Failed. migration_poc is unaffected, but runs the same engine. Its periodic stalls, recovered by the 10-minute restart (D90), fit the same pattern, so it should also be restarted on upwell.6 before a cutover is trusted.
+
+**5. The drain no longer waits for the engine's own sequence step.** After "Follow mode is now done, reached endpos", pgcopydb's main process still copies the sequences through its catalog, and in about one run in four of `TestP1CutoverRestartAtEveryStep` it waited there for its full two minutes (upwell.2's catalog wait) with all changes applied. The drain waited for the unit to exit and timed out: a NO-GO. A draining database whose engine has logged its end position is now stopped and counted drained. Upwell syncs the sequences itself in the next step, and the origin and data checks still confirm the end position. `TestDrainDoesNotWaitForEngineSequenceStep` holds the catalog the moment the engine reports its end position: NO-GO before, GO after.
+
+The readiness gate's "Migration is streaming" condition now also accepts a NO-GO from a cutover that set no end position (streaming continued). The cutover start already cleared such a verdict, but the gate waited for it to be empty, so neither the console nor `TestP1HeartbeatNeverThenLate` could start the second cutover.
+
+A cutover's NO-GO now carries its cause in the operation's error ("verdict NO-GO for db: the final heartbeat did not reach the target …"), not only in the step log; `TestP1HeartbeatNeverThenLate` checks that.
+
+Build `0.18+upwell.6` (`deploy/install.sh`, `pgpack.EngineBuildRequired`): Upwell refuses upwell.5 for new launches, so the installer rebuilds.
+
+## D109. A database the heartbeat shows current is In sync, whatever its byte backlog
+The droplet, m33hv5, 2026-10-19: TPC-C on migration_db while migration_poc had no writes. migration_poc flipped between In sync and Catching up every few seconds. WAL is the whole cluster's: migration_poc's slot reads every change migration_db makes (about 30 MiB/s), and its position moves only when the engine reports it, about every 10 s. So its byte backlog swung between a few MB and 300 MB with nothing of its own waiting, around the 16 MB `cutover_lag_threshold_mb`.
+
+A database is now In sync when its byte backlog is under the threshold, **or** when the latest heartbeat measurement (taken in the last minute) shows the target at most 30 s behind (three heartbeat intervals). The heartbeat is a write in that database, so it measures that database's own lag. The readiness gate's own lag condition (`cutover_max_lag_seconds`) is unchanged.
+
+`TestIdleDatabaseStaysInSyncBesideBusyOne` writes a few MB of WAL a second into one database and samples the other for 60 s: out of sync in 10 of 60 samples before, none after.
+
+## D110. upwell.6 cut the apply rate by five sixths; upwell.7 syncs on the interval only
+The droplet, m33hv5, 2026-10-19, TPC-C again on upwell.6: migration_db received 8–10 MiB/s of source WAL and applied 3.6 MiB/s, while the source wrote about 30 MiB/s.
+
+Measured locally with pgbench (8 clients, 30 s; counted when every row is on the target, not when the slot is confirmed, which upwell.5 did too early, D108):
+
+| Build | Applied transactions/s |
+| --- | --- |
+| upwell.5 | 462 |
+| upwell.6 | 75 |
+| upwell.7 | 510 |
+
+D106's 372 was measured by the slot, so it overstated upwell.5 at the time it was taken; the method is now the target row count.
+
+**Cause.** Besides its periodic syncs, patch 0006 forced a sync, and a durable-position query on the target, each time the apply found the replay drained and at every keepalive. Under load the receive process is slower than the apply, so the apply drains between almost every transaction. It synced per transaction and waited for the target each time.
+
+**Fix.** The drain and keepalive paths now sync only once the interval (500 ms) has passed. The drain branch runs every 100 ms while idle, so nothing waits longer than that. The end position still forces a sync. Nothing is published before it is confirmed, so safety is unchanged: `TestApplyErrorStopsProgress`, `TestApplyQueueBoundedMemory` and the cutover tests pass on the new build.
+
+The patch changed, so the build is `0.18+upwell.7`, and the installer rebuilds it.
+
+**What is left on the droplet.** The receive process (decode, then one SQLite row per change) takes 8–10 MiB/s of WAL, and one apply session takes perhaps two or three times what upwell.6 showed. A sustained TPC-C load writing 30 MiB/s of WAL is beyond both. The overview's catch-up estimate says so, and pausing the load before the cutover drains the backlog.
+
+## D111. The change files are written in batches (build 0.18+upwell.8)
+The request: keep looking for CDC speed while absolutely ensuring no data loss. The method was profiling, not guessing. While a pgbench load (8 clients, 60 s) drained, 150 gdb stack samples were taken of each engine process. Neither process was CPU-bound (receive 17%, apply 21% of a core); both were mostly waiting:
+- **receive**: 58 of 150 samples waiting for the `output.db` semaphore, 41 in fsync, 23 in write.
+- **apply**: 101 of 150 waiting for the same semaphore, held by receive.
+
+**Cause.** receive wrote each message as one `output` row plus one `pgoutput_col` row per column. Each was its own auto-committed SQLite transaction, under the semaphore: about a dozen commits for one changed row, each writing whole pages, with fsyncs at every WAL checkpoint. The transform did the same per statement in `replay.db`.
+
+Patch `0008-write-the-change-files-in-batches.patch`:
+- **receive** writes in one SQLite transaction until a boundary: COMMIT, ROLLBACK, keepalive, switch or end position. Inside a transaction it commits every 1,000 messages. A message and its columns are committed or rolled back together; before, a crash could leave a row without some of its columns. The open batch is committed before receive tells the transform it is done, and when a file is closed or rotated.
+- **transform** writes `replay.db` in one transaction per pass, every 1,000 statements, and rolls back a failed pass.
+- **checkpoints**: `output.db` and `replay.db` checkpoint every 16,000 pages (64 MB) instead of 1,000.
+- **for tests**: `PGCOPYDB_MAX_REPLAYDB_SIZE` overrides the 1 GB rotation size, because `clone --follow` has no option for it.
+
+**Why this cannot lose data.** Neither file is the durable record. The source slot is confirmed only to positions the target has durably committed (D108). What was not yet committed into `output.db` when the engine stops lies after that position, so the slot sends it again on restart, as after any crash. The transform reads only committed rows, and applies only transactions whose COMMIT it can see. The apply begins from the target's replication origin.
+
+Measured locally (pgbench 8 clients, 60 s, counted when every row is on the target):
+
+| Build | Applied transactions/s |
+| --- | --- |
+| upwell.7 | 385 |
+| + batched `output.db` | 496 |
+| + batched `replay.db` | 583 |
+| + 64 MB checkpoints (upwell.8) | 620 (+61%) |
+
+After the change, receive often waits on the network: under this load it keeps up with the source at times.
+
+`TestEngineKilledUnderLoadLosesNothing`, under both plugins:
+- three writers mix inserts, updates and deletes in small transactions, plus 3,000-row transactions larger than a batch;
+- the change files rotate every 4 MB;
+- the whole engine is killed with SIGKILL four times.
+
+The cutover ended GO with every row identical: 533,000 and 551,000 rows, three change files. The earlier safety tests (refused change, bounded queue, busy file, cutover restart at every step, heartbeat, overlap, large transactions, kill during apply) pass on this build, along with TOAST, data shapes, sequences, writers under both plugins, the pooler origin release, the idle-database test and Run again: 17 tests, 53 with subtests.
+
+**What is left.** Receive and the transform still share the `output.db` semaphore, and the transform holds it for a whole pass. In WAL mode SQLite lets one writer and readers work at once, so the semaphore is probably unnecessary for reading. But it is pgcopydb's own locking, so it is the next candidate, not part of this build.
+
+## D112. Workload shapes beyond TPC-C; the engine's publication stays off the target, and replica identities are copied (build 0.18+upwell.9)
+A bug bash over workload shapes unlike TPC-C, in `test/integration/workloads_test.go`. Each scenario changes the source while the database streams, under both plugins, and must end GO with every table identical. The comparison now covers every user schema, not only `public`. The shapes:
+- **wide**: 250 columns; merged INSERTs of 262 rows, the 65,535-parameter limit.
+- **huge**: values of 38 MB of text, 10 MB of bytea and a 100,000-element jsonb array.
+- **keys**: primary keys changing, simple and composite; a table made only of its key; a deferred unique constraint swapped in one transaction; one key deleted and inserted again; a row updated 1,000 times in one transaction; savepoints rolled back.
+- **names**: spaces, capitals, a double quote, reserved words, non-Latin names, a second schema.
+- **identity**: REPLICA IDENTITY FULL over rows with NULLs; USING INDEX, with its key updated.
+- **many**: 200 tables written in interleaved transactions, plus ON DELETE and ON UPDATE CASCADE.
+- **twophase**: PREPARE TRANSACTION, then COMMIT PREPARED and ROLLBACK PREPARED.
+- **types2**: interval, money, bit varying, uuid, inet and cidr, macaddr, ranges and multiranges, composite types and arrays of them, domains, tsvector, point, xml, json, numeric(40,10), char and varchar.
+
+**Found: REPLICA IDENTITY USING INDEX was lost, and the engine's own publication was restored on the target.** pgcopydb creates its publication on the source before it takes the schema dump, so the restore created it on the target too. pgcopydb also builds the indexes itself and leaves out pg_dump's index entries, which carry `ALTER TABLE … REPLICA IDENTITY USING INDEX`. On the target, `by_index` therefore had the default identity, and no primary key, while being listed in a publication. PostgreSQL refuses an UPDATE there: "cannot update table "by_index" because it does not have a replica identity and publishes updates".
+
+Since upwell.6 the apply stops on that error (D108) and retries, so nothing was skipped. Before upwell.6 the change would have been dropped silently. The same would happen with any publication of the customer's own on such a table, and the leftover publication outlived the migration on the customer's new primary.
+
+Fixes:
+- **Patch `0009-leave-the-engine-publication-out-of-the-restore.patch`**: the engine skips the publication named in `PGCOPYDB_SKIP_PUBLICATION`, both the PUBLICATION entry and its PUBLICATION TABLE entries. Upwell sets that variable to the slot name. The source's other publications are restored as before.
+- **Upwell (`tidyTarget`)**, when the base copy finishes and again before every launch:
+  - drops that publication from the target, which fixes copies made by older builds;
+  - gives every target table the source's replica identity where it is not the default (`pgpack.CopyReplicaIdentities`), with event `target_tidied`.
+- **Clean up** also drops the publication on the target.
+- **Verification**: `schema_objects` now compares non-default replica identities, so a difference is a NO-GO.
+
+`TestWorkloadReplicaIdentities` looped on the error under upwell.8. It ends GO under upwell.9, and the engine log shows "Skipping the engine's own publication". The other seven shapes passed on upwell.8 unchanged, both plugins: wide, huge, keys, names, many, twophase and types2.
+
+## D113. An alert before the slot's WAL headroom runs out
+`alert_slot_headroom_hours_warn` (4 h) and `alert_slot_headroom_hours_crit` (1 h) were defined, but nothing read them. Upwell recorded the slot's `safe_wal_size` every tick, yet gave no warning before PostgreSQL invalidated the slot at `max_slot_wal_keep_size`. An invalidated slot means restarting that database from zero.
+
+The alerter now keeps 15 minutes of headroom readings per database, whatever the database's state: a stopped database's slot does not advance at all. From readings at least two minutes apart it estimates when the headroom reaches zero, and only while it shrinks (`headroomRunsOut`). It raises `slot_headroom_warning` within 4 hours and `slot_headroom_critical` within 1 hour. The message gives the headroom left, the estimate and the remedies (pause the writes, let the apply catch up, raise `max_slot_wal_keep_size`).
+
+Tests:
+- `TestHeadroomRunsOut` (unit): shrinking, steady, growing, too short a window, one sample.
+- `TestSlotHeadroomAlert` stops a database and writes a few MB of WAL a second against the local 1 GB cap. The critical alert fired with 575 MiB left, about 2½ minutes before the slot would have been lost, and cleared once the database streamed again.
+
+## D114. Two ways the engine lost committed rows: COPY on the source, and change-file rotation
+The workload bug bash added a bulk-load shape, and the kill-under-load test failed again. Both found rows that the source committed and the target never got. Verification caught every case (NO-GO, `row_counts`), but these are engine bugs, fixed in build `0.18+upwell.11`.
+
+**COPY on the source (upstream v0.18).** PostgreSQL writes the rows of a COPY into one WAL record per page, so every row decoded from it carries the same LSN (checked with `test_decoding` on the local source: five copied rows, one LSN). pgcopydb keys its change file on `(action, lsn)` and stores with `INSERT OR REPLACE`, so each page of a COPY kept only its last row. In `TestWorkloadBulkCopy`, 26,100 rows on the source became 172 on the target, under both plugins. The key is now `(action, lsn, seq)`, where the receive numbers the messages of one action at one LSN (patch 0011). The old key existed so a transaction sent again after a restart replaces its first copy. That still holds: the slot sends whole transactions again in the same order, so each message gets the same `seq`. A change file made by an older build gets the column and the new key when it is opened.
+
+**Rotation (Upwell's batching widened it).** The receive starts a new change file after a COMMIT once the file passes a size limit (1 GB by default). The apply transforms one transaction per pass and, when a pass finds nothing new, checks whether the file is closed; if so it moves to the next file. A pass that ended just before the receive stored the file's last messages, followed by a check just after the receive closed the file, moved on without them. The transaction whose COMMIT ended the file was then never applied: the next file's positions passed its commit. Since D111 the receive stores up to 1,000 messages at a time, so the end of a large transaction lands in one commit right before the rotation, which made the window far easier to hit. The kill test lost exactly that transaction (xid 1843023: its commit LSN was the rotation LSN). The apply now reads a closed file once more before it moves on; in catchup mode it stops only after a pass that began once the receive was done (patch 0010). An earlier idea, holding keepalives back while a transaction is incomplete, was dropped: the evidence did not support it, and the keepalive positions the walsender sends do not pass a transaction's commit before the transaction is sent.
+
+Tests:
+- `TestWorkloadBulkCopy`: COPY into a keyed table, a keyless table (REPLICA IDENTITY FULL) and a partitioned table, several COPYs in one transaction, one rolled back, then updates and deletes of the copied rows. upwell.10: NO-GO under both plugins; upwell.11: GO.
+- `TestRotationKeepsEveryTransaction`: three writers, the change files rotate every MB, no failures; `PGCOPYDB_TEST_ADVANCE_DELAY_MS=50` widens the window. The old logic with the delay lost a 1,500-row transaction; upwell.11 ended GO in 6 of 6 runs.
+- `TestEngineKilledUnderLoadLosesNothing` now makes half of its large transactions COPYs, so kills land while copied rows are sent again.
+
+## D115. Multi-table TRUNCATE, the source's text settings, and two operational fixes
+A second workload bug bash (shapes older databases accumulate, ETL reloads, source settings) found two ways the target could end up with data that differs from the source. Verification flagged both as NO-GO; engine build `0.18+upwell.12` fixes them.
+
+**TRUNCATE of several relations (upstream v0.18).** A TRUNCATE lists every relation it empties: all partitions of a partitioned table, the tables of `TRUNCATE a, b`, and those reached by CASCADE. pgoutput sends them in one message and the decoder kept only the first; test_decoding prints them on one line and the parser read the whole list as one table name. `TRUNCATE events` on a partitioned table left the target's second partition full, and the next insert stopped the apply on a duplicate key. Without such an insert, the target would simply have kept rows the source deleted. Every relation is now truncated (patch 0014). The receive keeps pgoutput's whole list in the change file; test_decoding's list is parsed with quoted names (a table named `we, ird` stays one name). Each relation becomes a statement of its own, executed with CASCADE: the source can only truncate a table together with every table that references it, so CASCADE on the target reaches only tables the source truncated in the same command. `ONLY` stays, so `TRUNCATE ONLY parent` never empties an inheritance child on the target. A partitioned target table still drops `ONLY` (the apply already rewrote that).
+
+**The source's text settings.** Every value crosses as text, through the base copy's COPY and through the walsender's output, and both sessions took the source database's and role's settings. With `ALTER DATABASE … SET DateStyle = 'SQL, DMY'` on the source, dates and timestamps were read back on the target month first (same row counts, different values). `IntervalStyle` (negative SQL-standard intervals), `lc_monetary` (money) and `extra_float_digits` (fewer float digits; the change stream never pinned it) do the same. Every engine session, and the change stream before `START_REPLICATION`, now uses ISO dates, `postgres` intervals, hex bytea, the C money format and full float precision (patch 0012). Upwell's verification already pinned the same settings, so its NO-GO was correct. The database's own settings still reach the target (D65).
+
+**Target replication origins.** The apply records its progress in one replication origin per database. The target keeps `max_active_replication_origins` of them (PostgreSQL 18, default 10), before 18 `max_replication_slots`, and origins left by earlier migrations count too. When they ran out, each base copy failed only once it finished. Preflight now blocks (`target_origins`, hard), naming the setting.
+
+**Two operational fixes from the 16-thread TPC-C run (bundle m33hv5-20261023).**
+- The `backlog_growing` alert (five rising samples in a row) fired and cleared 69 times in a few hours: under steady load the backlog rises and dips from one sample to the next. It now looks at a 10-minute window. It fires when the backlog grew by at least 64 MiB and a tenth over at least 5 minutes of readings. It stays on until the backlog stops growing over the window or drops under the in-sync size (16 MiB), and it resolves when the database leaves streaming. The message says how much it grew and how fast.
+- The engine's warning that the target's origin is behind the last COMMIT it sent made up 10,291 of the run's 13,314 engine log lines, and 4,330 of 5,000 lines in the exported log. It is routine: the apply commits without waiting for the flush, so the target flushes a moment later. Progress kept being published (the slot's position followed the stream all night). It is now a debug message (patch 0013); `apply_stalled` still alerts if the target stops advancing.
+
+Not covered locally: `lc_monetary` differences (the local clusters have only the C locales).
+
+Tests:
+- `TestWorkloadLegacyShapesAndReloads`: classic inheritance (rows through the parent and the children, `TRUNCATE ONLY` on the parent), dropped columns and a column added with a default, truncate-and-COPY reloads in one transaction, a partitioned table truncated, `RESTART IDENTITY`, `TRUNCATE … CASCADE` across a foreign key, and two tables truncated at once (one named `we, ird`). upwell.11: the apply stopped on a duplicate key in the second partition; upwell.12: GO under both plugins.
+- `TestWorkloadSourceDatabaseSettings`: `extra_float_digits = -10`, `DateStyle 'SQL, DMY'`, `IntervalStyle sql_standard`, `bytea_output escape` and `TimeZone Asia/Kolkata` on the source database. upwell.11: NO-GO (checksums differ) under both plugins; upwell.12: GO.
+- `TestPreflightTargetOriginsFull`: the target's origins filled; preflight blocks, and passes once they are freed.
+- `TestBacklogGrowing` (unit): a steady sawtooth stays quiet; real growth fires; hysteresis; too few readings; growth under a tenth of a large backlog.
+
+## D116. The installer failed after adding the PostgreSQL repository
+On a droplet without the PostgreSQL apt repository, `install.sh` stopped with "could not add the PGDG apt repository" although its log showed the repository added and `apt-get update` reaching it. The installer runs with `set -o pipefail` and called `yes | apt.postgresql.org.sh -y`: once the script exits, `yes` is killed by SIGPIPE (exit 141), so the line failed every time. Earlier droplets already had the repository and skipped the step. The script now runs with `-y` alone and standard input from /dev/null. Reproduced on Ubuntu 24.04 with the real script: the old line exits 141 with the repository added; the new line succeeds. The Go download's `jq … | head -1` is now `sed -n 1p` for the same reason (a second match would have killed jq).
+
+## D117. Database discovery with a migration user other than doadmin
+With a dedicated migration user on the source (LOGIN REPLICATION and pg_read_all_data), the wizard's Databases step said "No databases found" although the connection test passed. Discovery read every database's size in one query, and `pg_database_size` needs CONNECT on the database (or pg_read_all_stats). DigitalOcean's internal databases refuse a user other than doadmin, so the query failed. The error arrived only while the rows were read, and the loop never checked `rows.Err()`, so the failure looked like an empty list. Sizes are now read only where the user may connect or reads all statistics. A database it cannot reach is listed unticked, with "cannot connect" and the server's reason, as before. A read error is now returned instead of an empty list. The same unchecked read was fixed where a short read matters: the verification results shown on the page and in the report, and the re-encryption of stored credentials on key rotation (a short read would have left some unreadable under the new key). Other unchecked loops only fill screen lists from Upwell's own store.
+
+Test: `TestDiscoverWithUnreachableDatabase`: a database with CONNECT revoked from PUBLIC and a user like the customer's. Before: no error and no databases. After: the migrated database listed and ticked with its size, the other skipped with the reason.
+

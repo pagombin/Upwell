@@ -29,6 +29,21 @@ func TestHappyPath(t *testing.T) {
 	e.waitDBState(id, a, 3*time.Minute, orch.DInSync)
 	e.waitDBState(id, b, 3*time.Minute, orch.DInSync)
 	e.waitFor(30*time.Second, "migration state streaming", func() bool { return e.migration(id).Migration.State == orch.MStreaming })
+	// D102: the base copy's duration, in its event and in the view.
+	for _, ev := range eventsOf(t, e, id) {
+		if ev["type"] == "base_copy_done" && ev["database"] == a {
+			if msg, _ := ev["message"].(string); !strings.Contains(msg, "finished in ") || !strings.Contains(msg, "MiB/s") {
+				t.Errorf("base copy event without its duration: %s", msg)
+			}
+		}
+	}
+	var bv struct {
+		BaseCopyMs map[string]int64 `json:"base_copy_ms"`
+	}
+	e.do("GET", "/api/v1/migrations/"+id, nil, &bv, 200)
+	if bv.BaseCopyMs[a] <= 0 || bv.BaseCopyMs[b] <= 0 || bv.BaseCopyMs[a] > int64(3*time.Minute/time.Millisecond) {
+		t.Errorf("base copy durations in the view: %v", bv.BaseCopyMs)
+	}
 	w := startWriter(t, a)
 	time.Sleep(3 * time.Second)
 	// Stop and resume one database while writes continue.
@@ -150,7 +165,19 @@ func TestS02PrivilegeLostMidStream(t *testing.T) {
 	w := startWriter(t, name)
 	time.Sleep(6 * time.Second)
 	w.Stop()
-	e.waitDBState(id, name, 2*time.Minute, orch.DInSync)
+	// Since D108 the apply reads the target's answers, so it usually stops on
+	// the refused SET and the database fails with the target's message. That
+	// ends the test: nothing was confirmed past what the target committed.
+	e.waitDBState(id, name, 2*time.Minute, orch.DInSync, orch.DFailed)
+	if d := e.db(id, name); d.State == orch.DFailed {
+		if !strings.Contains(d.LastError, "permission denied to set parameter") {
+			t.Fatalf("failed with %q, want the target's permission error", d.LastError)
+		}
+		t.Logf("the engine stopped on the target's error: %s", d.LastError)
+		superSQL(t, dstPort, "postgres", "GRANT SET ON PARAMETER session_replication_role TO doadmin")
+		e.abortAndClean(id, "S02 mid-stream")
+		return
+	}
 	// First line of defence: nothing reaches the target, so the heartbeat
 	// latency grows and the readiness gate refuses the cutover before anyone
 	// stops writers.

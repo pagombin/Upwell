@@ -46,7 +46,13 @@ func Discover(ctx context.Context, src, dst pg.Conn) ([]DiscoveredDB, error) {
 		return nil, err
 	}
 	defer c.Close(ctx)
-	rows, err := pg.Query(ctx, c, `SELECT datname, pg_database_size(oid), pg_encoding_to_char(encoding), datcollate
+	// pg_database_size needs CONNECT on the database (or pg_read_all_stats):
+	// a database the user may not reach (DigitalOcean's internal ones, for a
+	// user other than doadmin) failed the whole list (D117). Its size is
+	// left at 0, and the connection below gives the reason it is skipped.
+	rows, err := pg.Query(ctx, c, `SELECT datname,
+			CASE WHEN has_database_privilege(oid, 'CONNECT') OR pg_has_role('pg_read_all_stats', 'MEMBER') THEN pg_database_size(oid) ELSE 0 END,
+			pg_encoding_to_char(encoding), datcollate
 		FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname`)
 	if err != nil {
 		return nil, err
@@ -61,6 +67,11 @@ func Discover(ctx context.Context, src, dst pg.Conn) ([]DiscoveredDB, error) {
 		out = append(out, d)
 	}
 	rows.Close()
+	// An error while reading the rows ended the loop as if there were none:
+	// the wizard showed "No databases found" instead of the error.
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	targets := map[string]bool{}
 	if t, err := pg.Connect(ctx, dst, 30*time.Second); err == nil {
 		names, _ := pg.QueryStrings(ctx, t, `SELECT datname FROM pg_database`)

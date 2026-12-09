@@ -56,7 +56,10 @@ func (o *Orchestrator) Readiness(ctx context.Context, id string) ([]Condition, b
 	now := store.Now()
 	var out []Condition
 	all := true
-	out = append(out, Condition{Key: "started", Label: "Migration is streaming", OK: m.Flags.Started && !m.Flags.Aborted && !m.Flags.CleanedUp && m.Flags.Verdict == "", Detail: Label(m.State)})
+	// A NO-GO from a cutover that set no end position left streaming running:
+	// a new cutover may start (StartCutover clears that verdict).
+	retryable := m.Flags.Verdict == "NO-GO" && noEndPositions(o, ctx, m.ID)
+	out = append(out, Condition{Key: "started", Label: "Migration is streaming", OK: m.Flags.Started && !m.Flags.Aborted && !m.Flags.CleanedUp && (m.Flags.Verdict == "" || retryable), Detail: Label(m.State)})
 	for _, d := range included(dbs) {
 		c := Condition{Key: "in_sync", Label: d.SourceName + " in sync", Database: d.SourceName}
 		switch {
@@ -1029,6 +1032,7 @@ func (o *Orchestrator) finishCutover(ctx context.Context, m Migration, op *Opera
 	if f.Cutover != nil {
 		pause = f.Cutover.WritePauseMS
 	}
+	go o.archiveRun(context.WithoutCancel(ctx), m.ID, verdict) // D105: the run history
 	if verdict != "GO" {
 		// Applications stay on the source: give it its writes back.
 		if uerr := o.undoFreeze(ctx, m.ID, "Upwell", "the verdict is NO-GO"); uerr != nil {
@@ -1063,7 +1067,11 @@ func (o *Orchestrator) finishCutover(ctx context.Context, m Migration, op *Opera
 	if verdict == "GO" {
 		op.Finish(nil, res)
 	} else {
-		op.Finish(fmt.Errorf("verdict NO-GO for %s", strings.Join(failed, ", ")), res)
+		err := fmt.Errorf("verdict NO-GO for %s", strings.Join(failed, ", "))
+		if ferr != nil {
+			err = fmt.Errorf("verdict NO-GO for %s: %w", strings.Join(failed, ", "), ferr)
+		}
+		op.Finish(err, res)
 	}
 }
 
@@ -1192,11 +1200,14 @@ func (o *Orchestrator) Verification(ctx context.Context, id string) (string, []V
 	for rows.Next() {
 		var r VerificationRow
 		var detail string
-		rows.Scan(&r.Database, &r.CheckID, &r.Result, &r.Title, &detail, &r.TS)
+		if err := rows.Scan(&r.Database, &r.CheckID, &r.Result, &r.Title, &detail, &r.TS); err != nil {
+			return run, nil, err
+		}
 		r.Detail = json.RawMessage(detail)
 		out = append(out, r)
 	}
-	return run, out, nil
+	// D117: an error while reading must not shorten the results silently.
+	return run, out, rows.Err()
 }
 
 var _ = engine.FailNone

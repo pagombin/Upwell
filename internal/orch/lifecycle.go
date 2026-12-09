@@ -155,15 +155,35 @@ func (o *Orchestrator) SetConnection(ctx context.Context, a audit.Actor, id, kin
 	if err != nil {
 		return Connection{}, err
 	}
-	if err := o.requireEditable(m); err != nil {
-		return Connection{}, err
-	}
 	if err := in.Validate(); err != nil {
 		return Connection{}, err
 	}
 	existingID := m.SourceConnID
 	if kind == "target" {
 		existingID = m.TargetConnID
+	}
+	// D100: after the start, only changes that cannot strand the migration.
+	var before *Connection
+	if m.Flags.Started {
+		if existingID == "" {
+			return Connection{}, uerr("conn_frozen", "This migration started without a "+kind+" connection.", "")
+		}
+		oldPG, old, err := o.PGConn(ctx, existingID)
+		if err != nil {
+			return Connection{}, err
+		}
+		unlock := o.lock(m.ID) // no launch or resume while this is decided
+		defer unlock()
+		if m, err = o.GetMigration(ctx, id); err != nil {
+			return Connection{}, err
+		}
+		if err := o.checkStartedConnChange(ctx, m, kind, old, oldPG, in); err != nil {
+			return Connection{}, err
+		}
+		if classifyConnChange(old, in) == changeNone {
+			return old, nil
+		}
+		before = &old
 	}
 	var secretID string
 	if in.Password != "" {
@@ -187,8 +207,32 @@ func (o *Orchestrator) SetConnection(ctx context.Context, a audit.Actor, id, kin
 		col = "target_conn_id"
 	}
 	o.st.DB.ExecContext(ctx, `UPDATE migrations SET `+col+`=?, updated_at=? WHERE id=?`, cid, store.Now(), m.ID)
-	o.updateFlags(ctx, m.ID, func(f *Flags) { f.PreflightOK = false })
-	o.audit.Append(ctx, a, "migration.connection."+kind, m.ID, nil, map[string]any{"host": in.Host, "port": in.Port, "user": in.User, "dbname": in.DBName, "sslmode": in.SSLMode, "password_changed": in.Password != ""})
+	if before != nil {
+		if err := o.retargetEngines(ctx, m); err != nil {
+			o.st.DB.ExecContext(ctx, `UPDATE migrations SET `+col+`=?, updated_at=? WHERE id=?`, existingID, store.Now(), m.ID)
+			if rerr := o.retargetEngines(ctx, m); rerr != nil {
+				o.logf("error", "orchestrator", m.ID, "", "", "putting the engines back on the old %s connection failed: %v", kind, rerr)
+			}
+			return Connection{}, uerr("conn_engine", "The "+kind+" connection was not changed: the engine's records could not be updated ("+err.Error()+").", "The old connection is still in use.")
+		}
+	}
+	after := map[string]any{"host": in.Host, "port": in.Port, "user": in.User, "dbname": in.DBName, "sslmode": in.SSLMode, "password_changed": in.Password != ""}
+	if before == nil {
+		o.updateFlags(ctx, m.ID, func(f *Flags) { f.PreflightOK = false })
+		o.audit.Append(ctx, a, "migration.connection."+kind, m.ID, nil, after)
+	} else {
+		was := map[string]any{"host": before.Host, "port": before.Port, "user": before.User, "dbname": before.DBName, "sslmode": before.SSLMode}
+		if _, err := o.audit.Append(ctx, a, "migration.connection."+kind, m.ID, was, after); err != nil {
+			o.logf("error", "orchestrator", m.ID, "", "", "audit of the %s connection change failed: %v", kind, err)
+		}
+		o.Event(ctx, m.ID, "", "connection_changed", "warning", fmt.Sprintf("%s changed the %s connection of a started migration (%s:%d as %s, was %s:%d as %s%s); the next launch or resume uses it.",
+			a.Username, kind, in.Host, in.Port, in.User, before.Host, before.Port, before.User, map[bool]string{true: ", new password", false: ""}[in.Password != ""]), nil)
+		go func(ctx context.Context) { // a new address must be allowed
+			if _, _, err := o.SyncFirewall(ctx); err != nil {
+				o.logf("warn", "orchestrator", m.ID, "", "", "firewall update after the %s connection change: %v", kind, err)
+			}
+		}(context.WithoutCancel(ctx))
+	}
 	o.refreshState(ctx, m.ID)
 	return o.GetConnection(ctx, cid)
 }
@@ -568,7 +612,8 @@ func (o *Orchestrator) dbSpec(ctx context.Context, m Migration, d Database) (eng
 	spec := engine.DatabaseSpec{MigrationID: m.ID, Source: d.SourceName, Target: d.TargetName, SourceConn: src, TargetConn: dst,
 		Instance: d.Instance, SlotName: d.SlotName, OriginName: d.OriginName, Plugin: d.Plugin,
 		RunDir: filepath.Join(o.cfg.RunsDir(), d.Instance), TableJobs: tj, IndexJobs: ij, SplitLarger: v.Str("split_tables_larger_than"),
-		Offline: v.Str("mode") == "offline",
+		TCPUserTimeout: time.Duration(v.Int("engine_tcp_user_timeout_seconds")) * time.Second,
+		Offline:        v.Str("mode") == "offline",
 	}
 	// Under a write freeze the source database's properties include
 	// default_transaction_read_only = on, which pgcopydb would copy to the
@@ -814,6 +859,22 @@ func (o *Orchestrator) startAttempt(ctx context.Context, m Migration, d Database
 		if len(ended) > 0 {
 			o.Event(ctx, m.ID, d.SourceName, "stale_sessions", "warning", fmt.Sprintf("%s: ended %d session(s) a previous engine left open on the target, which would keep its replication origin busy: %s", d.SourceName, len(ended), strings.Join(ended, "; ")), map[string]any{"sessions": ended})
 		}
+	}
+	// D108: behind a pooler the apply's server session outlives the engine
+	// and keeps the replication origin without its application name.
+	if d.OriginName != "" {
+		did, err := pg.ReleaseOrigin(ctx, spec.TargetConn.WithDB(d.TargetName), d.OriginName)
+		if err != nil {
+			o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "releasing replication origin %s on the target: %v", d.OriginName, err)
+		}
+		if len(did) > 0 {
+			o.Event(ctx, m.ID, d.SourceName, "origin_released", "warning", fmt.Sprintf("%s: the replication origin %s was still held on the target, probably by a server session a connection pooler kept from the previous engine; Upwell %s", d.SourceName, d.OriginName, strings.Join(did, "; ")), map[string]any{"steps": did})
+		}
+	}
+	// D112: a copy that finished under an older engine left its publication,
+	// and the default replica identity, on the target.
+	if d.BaseCopyDone {
+		o.tidyTarget(ctx, m, d, spec)
 	}
 	if err := os.MkdirAll(plan.RunDir, 0o750); err != nil {
 		return err
@@ -1307,6 +1368,7 @@ func (o *Orchestrator) Abort(ctx context.Context, a audit.Actor, id, confirm str
 		o.Event(ctx, m.ID, "", "write_freeze", "critical", err.Error(), nil)
 	}
 	o.Event(ctx, m.ID, "", "aborted", "warning", "Migration aborted by "+a.Username+"; clean up removes its slots, publications and origins", nil)
+	go o.archiveRun(context.WithoutCancel(ctx), m.ID, "aborted") // D105
 	o.refreshState(ctx, m.ID)
 	return o.GetMigration(ctx, m.ID)
 }

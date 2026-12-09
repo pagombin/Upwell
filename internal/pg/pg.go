@@ -47,21 +47,37 @@ func (c Conn) URI() string {
 }
 
 // EngineURI is URI with tcp_user_timeout for the engine's long-lived
-// connections (D90): on the droplet a stalled connection to the target
-// went unnoticed for 33 minutes, because TCP keepalives only probe an idle
-// connection, not one waiting for its sent data to be acknowledged. With
-// it, the kernel ends such a connection after 2 minutes. A slow query is
-// unaffected (nothing is waiting for an acknowledgement).
-func (c Conn) EngineURI() string {
+// connections (D90): a connection whose sent data goes unacknowledged for that
+// long is ended by the kernel. 0 leaves the kernel's own retransmission limit
+// (about 15 minutes). D98: 120 s ended copies through a lossy path whose
+// flows stall for minutes and then recover, so the limit is a setting.
+func (c Conn) EngineURI(userTimeout time.Duration) string {
 	u, err := url.Parse(c.URI())
 	if err != nil {
 		return c.URI()
 	}
 	q := u.Query()
-	q.Set("tcp_user_timeout", "120000")
+	if userTimeout > 0 {
+		q.Set("tcp_user_timeout", strconv.FormatInt(userTimeout.Milliseconds(), 10))
+	}
+	// D101: a probe every 10 s on an idle connection. pgcopydb's own
+	// keepalive defaults reach only the URI it logs, so without these its
+	// connections used the kernel's 2 hours: idle CREATE INDEX workers went
+	// silent for minutes and a stateful device on the path forgot them. With
+	// a TCP_USER_TIMEOUT the kernel gives up on unanswered probes after it;
+	// without one, after 60 probes (about 10 minutes).
+	for k, v := range EngineKeepalives {
+		if q.Get(k) == "" {
+			q.Set(k, v)
+		}
+	}
 	u.RawQuery = q.Encode()
 	return u.String()
 }
+
+// EngineKeepalives are the libpq keepalive parameters of the engine's
+// connections (D101).
+var EngineKeepalives = map[string]string{"keepalives": "1", "keepalives_idle": "10", "keepalives_interval": "10", "keepalives_count": "60"}
 
 // connString includes the password, for pgx only.
 func (c Conn) connString() string {

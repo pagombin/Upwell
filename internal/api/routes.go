@@ -130,6 +130,10 @@ func (s *Server) register() {
 	s.add("POST", "/api/v1/migrations/{id}/verify", operator, "Run verification again", s.verify)
 	s.add("GET", "/api/v1/migrations/{id}/verification", viewer, "Latest verification", s.verification)
 	s.add("POST", "/api/v1/migrations/{id}/cleanup", operator, "Clean up", s.cleanup)
+	s.add("POST", "/api/v1/migrations/{id}/rerun", operator, "Run the migration again with the same definition (resets its target databases)", s.rerun)
+	s.add("GET", "/api/v1/runs", viewer, "Run history: every finished run with its headline numbers", s.runs)
+	s.add("GET", "/api/v1/runs/{id}/report", viewer, "A finished run's report as it was (html or md)", s.runReport)
+	s.add("DELETE", "/api/v1/runs/{id}", operator, "Delete a run from the history", s.deleteRun)
 	s.add("POST", "/api/v1/migrations/{id}/apply-rate", operator, "Measure the engine's apply rate", s.measureApplyRate)
 	s.add("GET", "/api/v1/apply-rate", viewer, "Measured apply rates", s.applyRates)
 	s.add("GET", "/api/v1/migrations/{id}/metrics", viewer, "Time series", s.metrics)
@@ -1050,6 +1054,7 @@ func (s *Server) getMigration(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	view["snapshot_waits"] = waits
+	view["base_copy_ms"] = s.Orch.BaseCopyDurations(r.Context(), m.ID) // D102
 	cl := map[string]float64{}
 	for _, n := range []string{"src_wal_rate", "src_connections", "dst_connections", "src_oldest_xact_s", "src_xmin_age"} {
 		if v, ok := s.Orch.LastValue(m.ID, "", n); ok {
@@ -1428,6 +1433,46 @@ func (s *Server) cleanup(w http.ResponseWriter, r *http.Request) error {
 	return opResponse(w, op, err)
 }
 
+func (s *Server) rerun(w http.ResponseWriter, r *http.Request) error {
+	var in orch.RerunOptions
+	if err := decode(r, &in); err != nil {
+		return err
+	}
+	op, err := s.Orch.Rerun(r.Context(), actor(r), r.PathValue("id"), r.Header.Get("Idempotency-Key"), in)
+	return opResponse(w, op, err)
+}
+
+func (s *Server) runs(w http.ResponseWriter, r *http.Request) error {
+	runs, err := s.Orch.ListRuns(r.Context())
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, runs)
+}
+
+func (s *Server) runReport(w http.ResponseWriter, r *http.Request) error {
+	format := r.URL.Query().Get("format")
+	b, err := s.Orch.RunReport(r.Context(), r.PathValue("id"), format)
+	if err != nil {
+		return err
+	}
+	if format == "md" {
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	} else {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+	}
+	_, err = w.Write(b)
+	return err
+}
+
+func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) error {
+	if err := s.Orch.DeleteRun(r.Context(), actor(r), r.PathValue("id")); err != nil {
+		return err
+	}
+	return writeJSON(w, 200, map[string]any{"deleted": true})
+}
+
 func (s *Server) measureApplyRate(w http.ResponseWriter, r *http.Request) error {
 	op, err := s.Orch.MeasureApplyRate(r.Context(), actor(r), r.PathValue("id"), r.Header.Get("Idempotency-Key"))
 	return opResponse(w, op, err)
@@ -1486,9 +1531,10 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) error {
 	if mig == "" {
 		mig = q.Get("migration")
 	}
+	short := ""
 	if mig != "" {
 		if m, err := s.Orch.GetMigration(r.Context(), mig); err == nil {
-			mig = m.ID
+			mig, short = m.ID, m.ShortID
 		}
 	}
 	sqlq := `SELECT seq, ts, level, component, COALESCE(migration_id,''), COALESCE(database,''), COALESCE(attempt,0), COALESCE(step,''), COALESCE(table_name,''), COALESCE(op,''), msg, COALESCE(raw,'') FROM logs WHERE 1=1`
@@ -1541,8 +1587,24 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) error {
 	if qint(r, "after") > 0 {
 		order = "ASC"
 	}
+	// D107: paged=1 returns a page newest first, with the number of matching
+	// lines in X-Total-Count.
+	paged := q.Get("paged") == "1"
+	if paged {
+		var total int
+		_, cond, _ := strings.Cut(sqlq, " FROM logs ")
+		if err := s.Store.DB.QueryRowContext(r.Context(), `SELECT count(*) FROM logs `+cond, args...).Scan(&total); err != nil {
+			return err
+		}
+		w.Header().Set("X-Total-Count", strconv.Itoa(total))
+		order = "DESC"
+	}
 	sqlq += " ORDER BY seq " + order + " LIMIT ?"
 	args = append(args, limit)
+	if paged {
+		sqlq += " OFFSET ?"
+		args = append(args, max(qint(r, "offset"), 0))
+	}
 	rows, err := s.Store.DB.QueryContext(r.Context(), sqlq, args...)
 	if err != nil {
 		return err
@@ -1554,14 +1616,20 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) error {
 		rows.Scan(&rec.Seq, &rec.TS, &rec.Level, &rec.Component, &rec.Migration, &rec.Database, &rec.Attempt, &rec.Step, &rec.Table, &rec.Op, &rec.Msg, &rec.Raw)
 		out = append(out, rec)
 	}
-	if order == "DESC" {
+	if order == "DESC" && !paged {
 		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 			out[i], out[j] = out[j], out[i]
 		}
 	}
 	if q.Get("format") == "download" {
 		w.Header().Set("Content-Type", "application/x-ndjson")
-		w.Header().Set("Content-Disposition", `attachment; filename="upwell-logs.jsonl"`)
+		// Each download gets its own name (scope, time, newest line), never
+		// upwell-logs.jsonl again and again.
+		var newest int64
+		if len(out) > 0 {
+			newest = out[len(out)-1].Seq
+		}
+		w.Header().Set("Content-Disposition", `attachment; filename="`+downloadName([]string{"logs", short, q.Get("database"), q.Get("level")}, fmt.Sprintf("-to%d.jsonl", newest))+`"`)
 		enc := json.NewEncoder(w)
 		for _, rec := range out {
 			enc.Encode(rec)
@@ -1573,23 +1641,53 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 	mig := r.PathValue("id")
-	q := `SELECT id, seq, COALESCE(migration_id,''), COALESCE(database,''), type, severity, message, data, ts FROM events`
+	// D102: filters (q searches the message, type and database; severity,
+	// database and type may each list several values, comma-separated),
+	// offset paging, and the number of matches in X-Total-Count.
+	var where []string
 	var args []any
 	if mig != "" {
 		m, err := s.Orch.GetMigration(r.Context(), mig)
 		if err != nil {
 			return err
 		}
-		q += ` WHERE migration_id=?`
+		where = append(where, "migration_id=?")
 		args = append(args, m.ID)
 	}
-	q += ` ORDER BY seq DESC LIMIT ?`
+	if q := strings.TrimSpace(r.URL.Query().Get("q")); q != "" {
+		like := "%" + strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(strings.ToLower(q)) + "%"
+		where = append(where, `(lower(message) LIKE ? ESCAPE '\' OR lower(type) LIKE ? ESCAPE '\' OR lower(COALESCE(database,'')) LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like)
+	}
+	for _, f := range []struct{ param, col string }{{"severity", "severity"}, {"database", "COALESCE(database,'')"}, {"type", "type"}} {
+		var vals []string
+		for _, v := range strings.Split(r.URL.Query().Get(f.param), ",") {
+			if v = strings.TrimSpace(v); v != "" {
+				vals = append(vals, v)
+			}
+		}
+		if len(vals) == 0 {
+			continue
+		}
+		where = append(where, f.col+" IN ("+strings.TrimSuffix(strings.Repeat("?,", len(vals)), ",")+")")
+		for _, v := range vals {
+			args = append(args, v)
+		}
+	}
+	cond := ""
+	if len(where) > 0 {
+		cond = " WHERE " + strings.Join(where, " AND ")
+	}
+	var total int
+	if err := s.Store.DB.QueryRowContext(r.Context(), `SELECT count(*) FROM events`+cond, args...).Scan(&total); err != nil {
+		return err
+	}
 	limit := qint(r, "limit")
 	if limit <= 0 || limit > 2000 {
 		limit = 500
 	}
-	args = append(args, limit)
-	rows, err := s.Store.DB.QueryContext(r.Context(), q, args...)
+	offset := max(qint(r, "offset"), 0)
+	rows, err := s.Store.DB.QueryContext(r.Context(), `SELECT id, seq, COALESCE(migration_id,''), COALESCE(database,''), type, severity, message, data, ts FROM events`+cond+` ORDER BY seq DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
 		return err
 	}
@@ -1603,6 +1701,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 		json.Unmarshal([]byte(data), &d)
 		out = append(out, map[string]any{"id": id, "seq": seq, "migration_id": migID, "database": db, "type": typ, "severity": sev, "message": msg, "data": d, "ts": ts})
 	}
+	w.Header().Set("X-Total-Count", strconv.Itoa(total))
 	return writeJSON(w, 200, out)
 }
 
@@ -1632,7 +1731,7 @@ func (s *Server) report(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	name := "upwell-" + rep.Migration.ShortID
+	name := strings.TrimSuffix(downloadName([]string{"report", rep.Migration.ShortID}, ""), "-")
 	switch format {
 	case "pdf":
 		b, err := rep.PDF()
@@ -1727,7 +1826,7 @@ func (s *Server) auditList(w http.ResponseWriter, r *http.Request) error {
 	}
 	if r.URL.Query().Get("format") == "download" {
 		w.Header().Set("Content-Type", "application/x-ndjson")
-		w.Header().Set("Content-Disposition", `attachment; filename="upwell-audit.jsonl"`)
+		w.Header().Set("Content-Disposition", `attachment; filename="`+downloadName([]string{"audit"}, ".jsonl")+`"`)
 		enc := json.NewEncoder(w)
 		for i := len(es) - 1; i >= 0; i-- {
 			enc.Encode(es[i])
@@ -1984,4 +2083,23 @@ func (s *Server) openapi(w http.ResponseWriter, r *http.Request) error {
 		},
 	}
 	return writeJSON(w, 200, doc)
+}
+
+// downloadName is "upwell-<parts>-<UTC time><suffix>", with each part kept to
+// letters, digits, dots, dashes and underscores, so that every download of a
+// log, report or audit trail has its own file name.
+func downloadName(parts []string, suffix string) string {
+	keep := []string{"upwell"}
+	for _, p := range parts {
+		p = strings.Map(func(r rune) rune {
+			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_' {
+				return r
+			}
+			return '_'
+		}, p)
+		if p != "" {
+			keep = append(keep, p)
+		}
+	}
+	return strings.Join(keep, "-") + "-" + time.Now().UTC().Format("20060102T150405Z") + suffix
 }

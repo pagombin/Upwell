@@ -104,6 +104,7 @@ var Catalog = []check.Definition{
 	cd("session_timeouts", check.ScopeSource, "Session timeouts", "acceptable"),
 	cd("slot_wal_cap", check.ScopeSource, "Slot WAL retention cap", "warning"),
 	cd("target_disk", check.ScopeTarget, "Target storage", "acceptable"),
+	cd("target_origins", check.ScopeTarget, "Replication origins free on the target", "hard"),
 	cd("repl_protocol", check.ScopeDatabase, "Replication connection", "hard"),
 	cd("read_privs", check.ScopeDatabase, "Read access to every table", "hard"),
 	cd("publication_privs", check.ScopeDatabase, "Decoding plugin", "hard"),
@@ -314,6 +315,12 @@ func (r *Runner) hostChecks(ctx context.Context) {
 				"Run install.sh again; it builds pgcopydb "+EngineBuildRequired+" from the v0.18 tag with the fixes in deploy/pgcopydb.", ev, t)
 		} else {
 			ok(r, "engine_commit_order", "", "", "pgcopydb "+e.EngineVersion+" applies transactions in commit order.", ev, t)
+		}
+		if EngineCommitOrderFixed(e.EngineVersion) && !EngineApplyUnthrottled(e.EngineVersion) {
+			r.emit("engine_apply_rate", "", "", check.Warning, false, "pgcopydb "+e.EngineVersion+" applies changes far more slowly than Upwell's current build: before upwell.4 it waits 100 ms before each transaction (at most about ten a second, D103), and before upwell.5 each next transaction is looked up by scanning the rest of its change file (D106). A busy source can build a backlog that takes days to drain.",
+				"Run install.sh again when no engine runs; it builds pgcopydb "+EngineBuildRequired+".", ev, t)
+		} else if EngineApplyUnthrottled(e.EngineVersion) {
+			ok(r, "engine_apply_rate", "", "", "pgcopydb "+e.EngineVersion+" applies transactions back to back.", ev, t)
 		}
 	}
 	r.networkCheck()
@@ -655,6 +662,34 @@ func (r *Runner) targetChecks(ctx context.Context) {
 		p.emit(check.Blocker, false, fmt.Sprintf("The target has %.0f GB; existing data plus %.1f × the databases being migrated needs %s.", e.TargetStorageGB, factor, humanBytes(need)), "Resize the target's storage before starting, or accept the risk.", ev)
 	default:
 		p.ok(fmt.Sprintf("Needs about %s of the target's %.0f GB.", humanBytes(need), e.TargetStorageGB), ev)
+	}
+	r.targetOrigins(ctx)
+}
+
+// targetOrigins checks that the target can track one more replication origin
+// per database (D115). The apply records its progress in one; the target
+// keeps max_active_replication_origins of them (PostgreSQL 18, default 10),
+// before 18 max_replication_slots, and origins left by earlier migrations
+// count too. Short of them, each base copy failed only when it finished,
+// with "could not find free replication state slot".
+func (r *Runner) targetOrigins(ctx context.Context) {
+	e := r.Env
+	n := len(e.Databases)
+	p := r.probe(ctx, "target_origins", "", "")
+	var limit, used int
+	var setting string
+	p.row(r.dst, `SELECT CASE WHEN current_setting('max_active_replication_origins', true) IS NOT NULL THEN 'max_active_replication_origins' ELSE 'max_replication_slots' END,
+		COALESCE(current_setting('max_active_replication_origins', true), current_setting('max_replication_slots'))::int,
+		(SELECT count(*) FROM pg_replication_origin)`).Scan(&setting, &limit, &used)
+	if e.Resuming {
+		used -= n
+	}
+	ev := map[string]any{"setting": setting, "limit": limit, "used": used, "needed": n}
+	if limit-used < n {
+		p.emit(check.Blocker, true, fmt.Sprintf("The target can track %d replication origins (%s) and %d exist; %d databases need one each.", limit, setting, used, n),
+			"Raise "+setting+" on the target (a restart), drop replication origins left by earlier migrations (Clean up on those migrations), or split the databases into several migrations.", ev)
+	} else {
+		p.ok(fmt.Sprintf("%d of %d replication origins free on the target (%s); %d needed.", limit-used, limit, setting, n), ev)
 	}
 }
 
@@ -1363,13 +1398,25 @@ var engineVersionRe = regexp.MustCompile(`^v?(\d+)\.(\d+)`)
 
 // EngineBuildRequired is the pgcopydb build deploy/install.sh makes: the
 // v0.18 tag with the patches in deploy/pgcopydb.
-const EngineBuildRequired = "0.18+upwell.2"
+const EngineBuildRequired = "0.18+upwell.12"
 
 var enginePatchRe = regexp.MustCompile(`\+upwell\.(\d+)`)
 
 // EngineCommitOrderFixed reports whether a pgcopydb version is Upwell's
 // build with the commit-order fix (D84): upstream 0.18 and its main branch
 // skip transactions whose BEGIN precedes the previous one's COMMIT.
+// EngineApplyUnthrottled reports whether the build applies transactions
+// back to back (patch 0004, D103) and finds each next transaction through an
+// index (patch 0005, D106).
+func EngineApplyUnthrottled(v string) bool {
+	m := enginePatchRe.FindStringSubmatch(v)
+	if m == nil {
+		return false
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n >= 5
+}
+
 func EngineCommitOrderFixed(v string) bool {
 	m := enginePatchRe.FindStringSubmatch(v)
 	if m == nil {

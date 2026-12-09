@@ -20,6 +20,7 @@ import (
 func (o *Orchestrator) Run(ctx context.Context) {
 	o.Reconcile(ctx)
 	go o.metrics.rollupLoop(ctx)
+	go o.netLoop(ctx)
 	for {
 		o.Tick(ctx)
 		iv := o.globalSettings(ctx).Int("sample_interval_seconds")
@@ -208,6 +209,18 @@ func (o *Orchestrator) superviseDB(ctx context.Context, m Migration, d Database)
 			o.afterExit(ctx, m, d, engine.FailTransient, "the engine's main process died")
 			return
 		}
+		// D108: once the engine reports its end position reached, its main
+		// process still copies the sequences through its own catalog and
+		// can wait there for minutes. Upwell syncs the sequences itself, and
+		// the origin and data checks that follow confirm the end position:
+		// take the engine's word and stop it.
+		if d.State == DDraining && d.EndPos != "" && classes.endposReached {
+			o.logf("info", "orchestrator", m.ID, d.SourceName, "", "the engine reached its end position; stopping it without waiting for its own sequence step")
+			o.mustStop(ctx, m, d, "end position reached")
+			o.endAttempt(ctx, d, nil, "reached its end position")
+			o.afterExit(ctx, m, d, engine.FailEndposReached, "reached its end position")
+			return
+		}
 		// D90: an apply that has applied nothing for a long time while the
 		// source changed is usually waiting on a connection that died on the
 		// way to the target (the droplet: 33 minutes until the engine saw
@@ -231,6 +244,12 @@ func (o *Orchestrator) superviseDB(ctx context.Context, m Migration, d Database)
 			o.mustStop(ctx, m, d, "slot lost")
 			o.endAttempt(ctx, d, nil, "replication slot invalidated")
 			o.afterExit(ctx, m, d, engine.FailSlotLost, classes.lastError)
+			return
+		}
+		if classes.changesLost && d.BaseCopyDone {
+			o.mustStop(ctx, m, d, "changes lost")
+			o.endAttempt(ctx, d, nil, "the changes the target still needs are gone")
+			o.afterExit(ctx, m, d, engine.FailChangesLost, classes.lastError)
 			return
 		}
 		// During streaming: if pgcopydb gave up or its apply process exited
@@ -273,16 +292,17 @@ func (o *Orchestrator) superviseDB(ctx context.Context, m Migration, d Database)
 		if pr.ApplyEnabled && !d.BaseCopyDone {
 			cols["base_copy_done"] = 1
 			d.BaseCopyDone = true
-			o.Event(ctx, m.ID, d.SourceName, "base_copy_done", "info", "Base copy of "+d.SourceName+" finished; streaming changes", nil)
+			o.baseCopyDone(ctx, m, d)
 		}
 		if d.BaseCopyDone && d.State != DDraining {
 			backlog := o.backlog(ctx, spec, pr.ReplayLSN)
 			cols["backlog_bytes"] = backlog
+			o.cdcProgress(ctx, m, d, pr.WriteLSN, pr.ReplayLSN, backlog)
 			thr := int64(o.Settings(ctx, m).Int("cutover_lag_threshold_mb")) << 20
 			if thr == 0 {
 				thr = 16 << 20
 			}
-			if backlog >= 0 && backlog < thr {
+			if (backlog >= 0 && backlog < thr) || o.heartbeatCurrent(ctx, m, d) {
 				if d.State != DInSync {
 					cols["state"] = DInSync
 					cols["in_sync_since"] = store.Now()
@@ -327,6 +347,8 @@ func (o *Orchestrator) superviseDB(ctx context.Context, m Migration, d Database)
 		reason = "reached its end position"
 	case classes.slotLost:
 		cls, reason = engine.FailSlotLost, classes.lastError
+	case classes.changesLost && d.BaseCopyDone:
+		cls, reason = engine.FailChangesLost, classes.lastError
 	case !d.BaseCopyDone:
 		cls, reason = engine.FailBaseCopy, firstNonEmpty(o.failureReason(ctx, m, d, classes), "the engine exited during the base copy")
 		if classes.engineLock {
@@ -379,6 +401,13 @@ func (o *Orchestrator) afterExit(ctx context.Context, m Migration, d Database, c
 	case engine.FailSlotLost:
 		o.setDB(ctx, d.ID, map[string]any{"state": DRestartRequired, "error_class": cls, "last_error": "The replication slot was invalidated (wal_status lost): " + reason})
 		o.Event(ctx, m.ID, d.SourceName, "slot_lost", "critical", d.SourceName+": the replication slot was invalidated, so this database must restart from zero. Upwell never does this automatically.", map[string]any{"reason": reason})
+	case engine.FailChangesLost:
+		// D108: the target's replication origin points before what the
+		// source slot still sends, into a CDC file that is gone: those
+		// changes exist nowhere any more, and resuming would skip them.
+		o.setDB(ctx, d.ID, map[string]any{"state": DRestartRequired, "error_class": cls, "next_retry_at": nil,
+			"last_error": "The changes the target still needs (from its replication origin onward) are gone: the engine removed the file holding them and the source slot has moved past them (" + reason + "). Restart this database from zero; resuming would skip those changes."})
+		o.Event(ctx, m.ID, d.SourceName, "changes_lost", "critical", d.SourceName+": the changes the target still needs are no longer available, so this database must restart from zero. Upwell never does this automatically.", map[string]any{"reason": reason})
 	case engine.FailBaseCopy:
 		v := o.globalSettings(ctx)
 		underLimit := d.SizeBytes <= int64(v.Int("auto_restart_base_copy_max_gb"))<<30
@@ -574,6 +603,20 @@ func (o *Orchestrator) backlog(ctx context.Context, spec engine.DatabaseSpec, re
 		return -1
 	}
 	return pg.LSNDiff(cur, replay)
+}
+
+// heartbeatCurrent reports whether the latest heartbeat measurement, taken
+// in the last minute, shows the target at most 30 s behind (three heartbeat
+// intervals). WAL is the whole cluster's: a database without writes of its
+// own streams its neighbours' changes too, and its byte backlog swings by
+// hundreds of megabytes between the engine's position reports although
+// nothing of its own is waiting (D109).
+func (o *Orchestrator) heartbeatCurrent(ctx context.Context, m Migration, d Database) bool {
+	if !o.Settings(ctx, m).Bool("heartbeat") {
+		return false
+	}
+	lag, at, ok := o.metrics.LastAt(m.ID, d.SourceName, "heartbeat_latency_s")
+	return ok && time.Since(at) <= time.Minute && lag <= 30
 }
 
 // maybeHeartbeat writes a periodic heartbeat every 10 s while streaming.

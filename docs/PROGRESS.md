@@ -4,10 +4,48 @@
 
 The request names `overnight-build-2`; that branch already exists, holds the earlier audit of 643e4c1 and is merged into `main`, and reusing it would need a force push, so this work continues on `claude/new-session-agkd2d`, which contains it. The audit document itself was not attached; its findings were fixed on `overnight-build-2` (sections below).
 
+### Droplet requests during the run
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| install.sh failed to build pgcopydb against PostgreSQL 18 headers (`cannot find -lreadline`) | fixed (D96) | build dependencies `libreadline-dev`, `libnuma-dev`; named check of `pg_config --libs` before building; not reproducible here (PGDG blocked by the network policy) |
+| Base copies of `migration_poc` closed by the target 2.5 to 6 minutes in ("SSL error: unexpected eof"); diagnostics to capture what closes them | done (D97) | socket samples, kernel counters, root packet-header capture (`upwell-netcapture`), incident report with a verdict, all in the support bundle; `internal/netdiag` tests, `TestNetworkIncidentOnClosedConnection` |
+| Every log download was named `upwell-logs.jsonl` | done (D97) | names carry the scope and time; `TestDownloadName` |
+| The first incident report: the droplet's own 120 s TCP_USER_TIMEOUT ended a stalled COPY connection on a lossy path (12% retransmits); the target never closed it | fixed (D98) | `engine_tcp_user_timeout_seconds` (600 s default); verdict reads stalls, retransmission rate and droplet-side drops; `TestStallVerdictFromDroplet` |
+| Four base copies failed after a 2-minute freeze with "database is locked" on the constraint summary (pgcopydb created constraints inside its catalog iteration) | fixed in Upwell's build (D99) | patch 0003, build `0.18+upwell.3`; `TestSlowConstraintDoesNotStallCopy`: upwell.2 failed with the droplet's error, upwell.3 reached In sync |
+| Edit the source or target connection, but never under a live migration | done (D100) | a password anytime (tested first); another address of the same cluster only with no engine running and no cutover; never another cluster or after abort, clean up or verdict; pgcopydb's recorded URIs follow the change; Connections dialog; `TestConnectionChangeRules`, `TestRetarget`, browser test |
+| 240 GB base copy failed: both CREATE INDEX connections timed out after sitting idle 9 m 40 s | fixed (D101) | pgcopydb never applied its keepalive defaults (connections used the kernel's 2 hours); a device next to the droplet forgot the idle flows and bounced their packets as RSTs carrying the droplet's own sequence numbers; engine URI now sets keepalives (`TestEngineConnectionsKeepAlive`: 119 min before, 10 s after); the side-less timeout now writes an incident (`TestRootCauseOfIndexConnectionTimeout`); the verdict names reflected RSTs and the idle time (`TestIdleThenReflectedRST`) |
+| The support bundle's network section was too big (41 MB of captures, 4 MB of samples) | done (D101) | capture keeps zero-window packets only from the clusters; bundle keeps windows around this migration's failures and only its clusters (droplet's data: 5.6 MB instead of 45.5 MB, reflected RSTs kept); `?network=full` and `none`; streamed download; `TestNetWindows`, `TestSelectAndFilterCaptures`, `TestSelectSamples` |
+| The local incident test's verdict counts no long connection among those the target closed (its COPY connection's FIN is not attributed) | noted | same on the code before D101; for the Part 4 bug bashes |
+| How long did the 300 GB base copy take; Events tab paging, search and layout | done (D102) | 54 min 52 s on the droplet; duration in the `base_copy_done` event and a Base copy table; events API `q`, `severity`, `database`, `type`, `offset`, `X-Total-Count`; `TestEventsPagingAndSearch`, `TestBaseCopyDoneMessage`, `TestHappyPath` |
+| CDC far too slow under TPC-C (137 GB backlog, about 76 h to drain) | fixed in Upwell's build (D103) | patch 0004 (`0.18+upwell.4`): no 100 ms wait per transaction, indexed next-transaction lookups, no fsync per message; pgbench 204 applied transactions a second against 5–7; preflight `engine_apply_rate`; catch-up estimate on the overview |
+| CDC still slow after upwell.4 (18 m behind after 19 m of TPC-C) | fixed in Upwell's build (D106) | the shipped patch 0004 lacked the lookup fixes; patch 0005 (`0.18+upwell.5`) adds them and an `output(xid)` index; pgbench 30 s: 372 applied transactions a second (154 before the last index, 5–7 with upwell.3) |
+| Run a migration again in place, keeping its definition | done (D105) | Run again (records the run, stops engines, removes slots/origins, resets target databases safely, back to setup); refused once applications switched; `TestRerunInPlace` |
+| Start from anywhere once preflight passed | done (D104) | Start migration button and dialog; Continue setup resumes at the right step |
+| Run history with headline numbers; nicer report | done (D105) | Run history screen, stored reports, delete; report headline grid and Performance section; `TestReportHeadline` |
+| Logs tab like Events; more verbose CDC logging | done (D107) | Pages view with totals; per-minute CDC progress lines; `TestLogsPaged` |
+| m33hv5: apply confirmation, pooled origin, SQLite busy, changes lost | done (D108) | engine upwell.6 (patches 0006, 0007); `TestApplyErrorStopsProgress`, `TestApplyQueueBoundedMemory`, `TestEngineWaitsForCDCFileLock`, `TestResumeFreesOriginHeldThroughPooler`, `TestDrainDoesNotWaitForEngineSequenceStep`, `TestClassify` |
+| Idle database flapping out of sync beside a busy one | done (D109) | heartbeat lag counts; `TestIdleDatabaseStaysInSyncBesideBusyOne` |
+| upwell.6 apply regression | done (D110) | engine upwell.7: 510 applied transactions/s locally (upwell.5 462, upwell.6 75) |
+| CDC batching | done (D111) | engine upwell.8: 620 applied transactions/s against 385 (60 s load); `TestEngineKilledUnderLoadLosesNothing` |
+| Workload-shape bug bash | done (D112) | engine upwell.9: the engine publication is kept off the target and replica identities are copied; `TestWorkload*` (8 shapes, both plugins) |
+| Slot WAL headroom alert | done (D113) | `TestHeadroomRunsOut`, `TestSlotHeadroomAlert` |
+| COPY rows and rotation losses | done (D114) | engine upwell.11; `TestWorkloadBulkCopy`, `TestRotationKeepsEveryTransaction`, kill test with COPYs |
+| upwell.11 regression | done | all 124 integration tests pass against upwell.11 (run in four groups); two tests updated for timing: S02 mid-stream now also accepts the engine stopping on the target's error (D108), and the snapshot-wait test waits for the collector's "wait ended" event |
+| Multi-table TRUNCATE, source text settings, target origins, alert noise | done (D115) | engine upwell.12; `TestWorkloadLegacyShapesAndReloads`, `TestWorkloadSourceDatabaseSettings`, `TestPreflightTargetOriginsFull`, `TestBacklogGrowing` |
+| upwell.12 regression | done | all 127 integration tests pass against the patch-built upwell.12; `TestBaseCopyTargetRestarted` now accepts the cut landing on the index build after a small table's COPY (the reason names the step either way) |
+| One base copy failed once with "insert into setup … Failed to initialize pgcopydb internal catalogs"; the rerun passed | not explained | not reproduced locally; noted for the Part 4 bug bashes |
+
 ### Part 1: scenarios
 
 | # | Scenario | Test | Plugin | Result | Fixed |
 | --- | --- | --- | --- | --- | --- |
+| 5 | Target failover: primary stopped at once, asynchronous standby promoted behind the same address (PgBouncer) | `TestP1TargetFailover` | both | pass | none needed: the origin's progress is replayed with the data |
+| 6 | Source failover: the slot is gone | `TestP1SourceSlotGone` | both | pass after fix | D95: was "failed (permanent)", now Restart required naming the missing slot |
+| 7 | Slot WAL lost (`wal_status` lost) | `TestP1SlotWALLost` | both | pass after fix | D95 |
+| 4 | Engine killed with SIGKILL mid-apply of a large transaction, resumed | `TestP1KillDuringLargeApply`, `TestFaultSIGKILLMainDuringCDC` | both | pass | none needed |
+| 9 | PgBouncer (session mode) drops every connection for 10 s while streaming | `TestP1PoolerDrop` | both | pass | none needed |
+| 16 | PostgreSQL 16 to 18 hashing over float, numeric, money, interval, json, ranges, multiranges, geometry, network, bit, bytea, arrays; one changed byte on 18 after GO | `TestP1CrossVersionHashing` | both | pass | D94: xml found the target's missing XML support (preflight now blocks); PostGIS not installed locally, not tested |
 | 15 | One changed byte in a table beyond the count limit and budget | `TestVerifyLargeTableOneByte`, `TestVerifyLargeTableFullGO` | pgoutput | pass | D91: full comparison by key range; "GO, not fully verified" |
 | 17 | Unreadable and descending sequences | `TestP1SequencesUnreadableAndDescending` (verification and sync directly), `TestP1SequencesStreaming` | both | pass | the suite's own comparison treated every sequence as ascending (fixed, D92); Upwell already handled both |
 | 18 | Every verification query failing in turn (26 to 30 queries, three verification paths) | `TestP1EveryVerificationQueryFails` | n/a (verification alone) | pass after fix | D92: an unreadable materialized view was a warning (GO); the session's version query was ignored |
