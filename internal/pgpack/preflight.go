@@ -86,6 +86,7 @@ var Catalog = []check.Definition{
 	cd("connect", check.ScopeClusters, "Clusters reachable", "hard"),
 	cd("trusted_sources", check.ScopeClusters, "Droplet allowed on both clusters", "hard"),
 	cd("session_pinning", check.ScopeClusters, "Sessions keep their settings (no transaction pooling)", "hard"),
+	cd("direct_endpoint", check.ScopeClusters, "Endpoint reaches every database (no pooler in the way)", "hard"),
 	cd("same_cluster", check.ScopeClusters, "Source and target are different", "hard"),
 	cd("version_order", check.ScopeClusters, "Target version at least source version", "hard"),
 	cd("primary", check.ScopeClusters, "Both endpoints are primaries", "hard"),
@@ -154,6 +155,10 @@ type Runner struct {
 	srcErr, dstErr   error
 	walRateBps       float64
 	totalSourceBytes int64
+	// badEndpoint is set when an endpoint is a pooler that cannot reach the
+	// migrated databases, or a standby (D130): that one blocker stands for
+	// every per-database check, which would only fail with it.
+	badEndpoint bool
 }
 
 // streamingOnly are the checks an offline migration does not need: it
@@ -211,7 +216,7 @@ func (r *Runner) Run(ctx context.Context) {
 	if r.dst != nil {
 		r.targetChecks(ctx)
 	}
-	if r.src != nil && r.dst != nil {
+	if r.src != nil && r.dst != nil && !r.badEndpoint {
 		for _, d := range e.Databases {
 			r.databaseChecks(ctx, d)
 		}
@@ -406,9 +411,16 @@ func (r *Runner) clusterChecks(ctx context.Context) {
 		}
 		t = time.Now()
 		conn, err := pg.Connect(ctx, side.c, 30*time.Second)
-		if err != nil {
+		if err != nil && pg.PoolerRefusal(err) {
+			// A pooler answered, so the droplet reaches it: one blocker (D130).
+			r.emit("connect", side.name, "", check.Blocker, true, fmt.Sprintf("The %s endpoint %s:%d is a connection pooler that does not know the database %s (it answered %q); %s.", side.name, side.c.Host, side.c.Port, side.c.DBName, pg.PoolerReply(err), pg.PoolerAdvice),
+				poolerFix, map[string]any{"error": err.Error(), "pooler": true}, t)
+			r.emit("trusted_sources", side.name, "", check.Info, false, "Not checked: the endpoint is a connection pooler.", "", map[string]any{}, t)
+		} else if err != nil {
 			r.emit("connect", side.name, "", check.Blocker, true, fmt.Sprintf("Upwell cannot connect to the %s cluster: %v", side.name, err), "Check the connection details and that this droplet is a trusted source.", map[string]any{"error": err.Error()}, t)
 			r.emit("trusted_sources", side.name, "", check.Blocker, true, "Not confirmed: the connection failed.", "Add this droplet to the cluster's trusted sources in the control panel.", map[string]any{}, t)
+		}
+		if err != nil {
 			if side.name == "source" {
 				r.srcErr = err
 			} else {
@@ -435,6 +447,7 @@ func (r *Runner) clusterChecks(ctx context.Context) {
 		}
 		t = time.Now()
 		r.sessionCheck(ctx, side.name, conn, side.c, t)
+		r.endpointCheck(ctx, side.name, side.c)
 		if side.name == "source" {
 			r.src, r.srcVer = conn, ver
 		} else {
@@ -463,7 +476,13 @@ func (r *Runner) clusterChecks(ctx context.Context) {
 	p.row(r.src, `SELECT pg_is_in_recovery()`).Scan(&sRec)
 	p.row(r.dst, `SELECT pg_is_in_recovery()`).Scan(&dRec)
 	if sRec || dRec {
-		p.emit(check.Blocker, true, "One endpoint is a standby; both must be primaries.", "Use the primary's connection details, not a read-only node's.", map[string]any{"source_standby": sRec, "target_standby": dRec})
+		// D130: one blocker; the per-database checks would fail with it.
+		r.badEndpoint = p.err == nil
+		which := map[bool]string{true: "source", false: "target"}[sRec]
+		if sRec && dRec {
+			which = "source and target"
+		}
+		p.emit(check.Blocker, true, fmt.Sprintf("The %s endpoint is a standby (pg_is_in_recovery() is true); both must be primaries: %s.", which, pg.PoolerAdvice), poolerFix, map[string]any{"source_standby": sRec, "target_standby": dRec})
 	} else {
 		p.ok("Both endpoints are primaries.", map[string]any{"source_standby": false, "target_standby": false})
 	}
@@ -480,6 +499,50 @@ func (r *Runner) clusterChecks(ctx context.Context) {
 	} else {
 		p.ok(fmt.Sprintf("About %d connections needed; %d free on the source and %d on the target.", need, sFree, dFree), ev)
 	}
+}
+
+// poolerFix is the remediation for an endpoint that is a pooler unable to
+// reach the migrated databases, or a standby (D130).
+const poolerFix = "Enter the cluster's direct primary host and port (on DigitalOcean the connection details' direct port, 25060, not the pool port), then run preflight again. " +
+	"A pooler in session mode that knows every database works, but the direct primary is preferred; a pooler in transaction mode never does."
+
+// endpointCheck connects to every migrated database through the side's
+// endpoint (D130, Anco failure 1). The Anco target was PgBouncer knowing
+// only defaultdb: the maintenance connection worked and every database's
+// checks then failed with "bouncer config error". A refusal by a pooler is
+// one blocker; other connection errors (a target database not created yet)
+// are left to the checks that own them.
+func (r *Runner) endpointCheck(ctx context.Context, side string, c pg.Conn) {
+	t := time.Now()
+	var refused []string
+	var first error
+	for _, d := range r.Env.Databases {
+		name := d.Source
+		if side == "target" {
+			name = d.Target
+		}
+		if name == c.DBName {
+			continue
+		}
+		conn, err := pg.Connect(ctx, c.WithDB(name), 30*time.Second)
+		if err == nil {
+			conn.Close(ctx)
+		} else if pg.PoolerRefusal(err) {
+			refused = append(refused, name)
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	ev := map[string]any{"host": c.Host, "port": c.Port, "refused": refused}
+	if len(refused) > 0 {
+		r.badEndpoint = true
+		ev["error"] = first.Error()
+		r.emit("direct_endpoint", side, "", check.Blocker, true, fmt.Sprintf("The %s endpoint %s:%d is a connection pooler that does not know %d of the databases to migrate (%s): it answered %q. Every check of those databases would fail the same way; %s.",
+			side, c.Host, c.Port, len(refused), strings.Join(limitList(refused, 5), ", "), pg.PoolerReply(first), pg.PoolerAdvice), poolerFix, ev, t)
+		return
+	}
+	ok(r, "direct_endpoint", side, "", fmt.Sprintf("Every database to migrate is reachable through the %s endpoint.", side), ev, t)
 }
 
 func freeConns(p *probe, c *pgx.Conn) int {

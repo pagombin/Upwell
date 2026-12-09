@@ -733,3 +733,14 @@ Tests:
 - `TestFreshStartReadsTheNewLogFromTheStart` (unit): a log rewritten in place, larger than the old position, with errors at the top. Before: no error read. After: the root cause names the failed GRANT.
 - `TestExtensionInPgCatalog`: pg_trgm installed in pg_catalog on the source. Before: the customer's error. After: created.
 
+
+## D130. A pooler or standby endpoint is one blocker (Anco failure 1, R2.1)
+On the Anco migration the target endpoint was PgBouncer, which knew only defaultdb. Preflight connected to defaultdb, so every cluster check passed, and then each migrated database's target checks failed with "Could not check: FATAL: bouncer config error (08P01)". Nothing said the endpoint was a pooler. The same cascade follows from a standby: preflight said "one endpoint is a standby" and still ran every database's checks.
+
+Preflight now connects to each migrated database through each endpoint right after the session check (`direct_endpoint`, hard). A refusal from a pooler (SQLSTATE 08P01 with "bouncer" or "no such database" in the message; PostgreSQL itself answers 3D000) is one blocker per side that names the databases, quotes the pooler's answer and says to use the cluster's direct primary host and port. A standby gives the same advice under `primary`. Either one skips the per-database and sampling checks, which could only fail the same way. When the pooler refuses even the maintenance database, the `connect` blocker says so and the trusted-sources check is info ("not checked"), since a pooler did answer. Other connection errors (a target database not created yet) stay with the checks that own them. A session-mode pooler that knows every database still passes, as before (`TestPoolerInFront`, `TestMigrationThroughSessionPooler`); a transaction-mode pooler is still refused by `session_pinning`.
+
+The connection test says the same, with two new lines: `primary` (pg_is_in_recovery) and `endpoint`. It probes the migration's chosen databases; before any are chosen it asks for a database that cannot exist, which PostgreSQL answers with "does not exist" and a pooler that knows only some databases refuses. `pg.Explain` turns a pooler refusal into the same advice wherever a connection fails.
+
+Tests:
+- `TestPreflightPoolerEndpoint`: PgBouncer (session mode) knowing only defaultdb in front of the target, with the migrated database present behind it. Before: four blockers, three of them "Could not check: … no such database". After: one blocker, `direct_endpoint` on the target, and the connection test reports the pooler with and without chosen databases.
+- `TestPoolerRefusal` (unit): the Anco message and PgBouncer's "no such database" are pooler refusals; PostgreSQL's 3D000 and a refused startup parameter are not.

@@ -476,3 +476,9 @@ Goal: run real transactions through real migrations and prove that nothing is lo
 **Results after the five bug bashes:** all 28 integration tests pass (`TestApplyThroughput` is a measurement, skipped by default) in 44 minutes, with no slot, origin or test database left on any cluster; the race-detector subset (happy path, double submit, reboot, pooler, schema drift) finds no data race; the browser suite passes 229 of 229 and its walkthrough ends GO; vet, staticcheck, golangci-lint and shellcheck are clean.
 
 **Still needs a droplet:** the installer for real (including tonight's changes: the PostgreSQL client 17+ rule, sqlite3 backups, SSH port detection for ufw), systemd, polkit, the watchdog and a reboot; whether the Advanced target's pooler runs in session mode and whether its `doadmin` has the apply privileges (the connection test now reports both); the engine's apply rate (F11).
+
+## Anco migration follow-up (2026-12-09): endpoints, extension members, write rate, privilege scripts
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Failure 1 / R2.1: a pooler (or standby) endpoint gave a cascade of per-database "could not check" blockers | fixed (D130) | one `direct_endpoint` blocker naming the direct primary; connection test lines `primary` and `endpoint`; `TestPreflightPoolerEndpoint` (4 blockers before, 1 after), `TestPoolerRefusal` |

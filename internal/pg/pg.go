@@ -5,6 +5,7 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Conn describes one endpoint. Password is never logged or put in a URI that
@@ -352,6 +354,8 @@ func Explain(err error) error {
 		return fmt.Errorf("nothing is listening at that host and port (%v)", trim(m))
 	case strings.Contains(m, "no such host"):
 		return fmt.Errorf("the hostname does not resolve (%v)", trim(m))
+	case PoolerRefusal(err):
+		return fmt.Errorf("this endpoint is a connection pooler that does not know this database; %s (%w)", PoolerAdvice, err)
 	case strings.Contains(m, "unsupported startup parameter"):
 		return fmt.Errorf("a connection pooler or proxy at this address refused a connection setting (%v)", trim(m))
 	case strings.Contains(m, "i/o timeout") || strings.Contains(m, "deadline exceeded") || strings.Contains(m, "timeout expired") || strings.Contains(m, "dial timeout"):
@@ -360,6 +364,40 @@ func Explain(err error) error {
 		return fmt.Errorf("the database does not exist (%v)", trim(m))
 	}
 	return err
+}
+
+// PoolerAdvice is what Upwell says about an endpoint that is a connection
+// pooler unable to reach the migrated databases, or a standby (D130).
+const PoolerAdvice = "use the cluster's direct primary host and port"
+
+// PoolerRefusal reports whether err is a connection pooler refusing a
+// database it does not know (D130). PgBouncer answers SQLSTATE 08P01 with
+// "no such database: <name>", or "bouncer config error" when it runs with
+// auth_user (the Anco target); PostgreSQL itself answers 3D000.
+func PoolerRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	pooler := func(msg string) bool {
+		msg = strings.ToLower(msg)
+		return strings.Contains(msg, "bouncer") || strings.Contains(msg, "no such database")
+	}
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		return pe.Code == "08P01" && pooler(pe.Message)
+	}
+	m := err.Error()
+	return strings.Contains(m, "08P01") && pooler(m)
+}
+
+// PoolerReply is a pooler's refusal in its own words ("FATAL: no such
+// database: x"), without the driver's connection preamble.
+func PoolerReply(err error) string {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		return pe.Severity + ": " + pe.Message
+	}
+	return err.Error()
 }
 
 func trim(s string) string {

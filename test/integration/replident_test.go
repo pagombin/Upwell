@@ -20,7 +20,7 @@ import (
 // admin user cannot do).
 func superExec(t *testing.T, db, sql string) {
 	t.Helper()
-	out, err := exec.Command("psql", "-X", "-v", "ON_ERROR_STOP=1", "-h", "/var/tmp/upwell-spike", "-p", fmt.Sprint(srcPort), "-U", "postgres", "-d", db, "-c", sql).CombinedOutput()
+	out, err := exec.Command("psql", "-X", "-v", "ON_ERROR_STOP=1", "-h", sockDir, "-p", fmt.Sprint(srcPort), "-U", "postgres", "-d", db, "-c", sql).CombinedOutput()
 	if err != nil {
 		t.Fatalf("psql: %v: %s", err, out)
 	}
@@ -171,7 +171,7 @@ func contains(s []string, v string) bool {
 
 func superExecDst(t *testing.T, db, sql string) {
 	t.Helper()
-	out, err := exec.Command("psql", "-X", "-v", "ON_ERROR_STOP=1", "-h", "/var/tmp/upwell-spike", "-p", fmt.Sprint(dstPort), "-U", "postgres", "-d", db, "-c", sql).CombinedOutput()
+	out, err := exec.Command("psql", "-X", "-v", "ON_ERROR_STOP=1", "-h", dstSock, "-p", fmt.Sprint(dstPort), "-U", "postgres", "-d", db, "-c", sql).CombinedOutput()
 	if err != nil {
 		t.Fatalf("psql: %v: %s", err, out)
 	}

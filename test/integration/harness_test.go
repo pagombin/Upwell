@@ -40,15 +40,13 @@ import (
 	"github.com/pagombin/upwell/internal/store"
 )
 
-const (
-	sockDir  = "/var/tmp/upwell-spike"
-	srcPort  = 55432
-	password = "spike-password-not-secret"
-)
+const password = "spike-password-not-secret"
 
-// The target can be another cluster, for example a newer major version:
-// UPWELL_IT_DST_PORT=55434 UPWELL_IT_DST_SOCK=/var/tmp/upwell-pg18.
+// The source and target can be other clusters, for example a newer major
+// version: UPWELL_IT_DST_PORT=55434 UPWELL_IT_DST_SOCK=/var/tmp/upwell-pg18.
 var (
+	sockDir = envStr("UPWELL_IT_SRC_SOCK", "/var/tmp/upwell-spike")
+	srcPort = envInt("UPWELL_IT_SRC_PORT", 55432)
 	dstPort = envInt("UPWELL_IT_DST_PORT", 55433)
 	dstSock = envStr("UPWELL_IT_DST_SOCK", sockDir)
 )
@@ -89,7 +87,13 @@ type Env struct {
 }
 
 func TestMain(m *testing.M) {
-	if out, err := exec.Command("bash", "../../spikes/env/local-clusters.sh", "up").CombinedOutput(); err != nil {
+	// Bring up (or only check) the clusters the tests use, not the defaults.
+	cmd := exec.Command("bash", "../../spikes/env/local-clusters.sh", "up")
+	cmd.Env = append(os.Environ(), "UPWELL_SPIKE_ROOT="+sockDir, fmt.Sprintf("SRC_PORT=%d", srcPort))
+	if dstSock == sockDir {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("DST_PORT=%d", dstPort))
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "local clusters are not available: %v\n%s", err, out)
 		os.Exit(1)
 	}
