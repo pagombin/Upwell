@@ -11,6 +11,7 @@ import { CrosshairProvider, seriesFor, TimeChart } from "../components/charts";
 import { LogViewer } from "../components/logview";
 import { Card, ConfirmDialog, Dialog, Empty, ErrorState, label, LongText, Pill, ProgressBar, Skeleton, Tile, Trunc, useAction } from "../components/ui";
 import { useMig } from "./migration";
+import { ObjectStatusCard } from "./objects";
 
 const RANGES = [{ m: 30, l: "30 minutes" }, { m: 180, l: "3 hours" }, { m: 720, l: "12 hours" }, { m: 2880, l: "2 days" }, { m: 10080, l: "7 days" }];
 
@@ -143,6 +144,7 @@ export function DatabaseScreen() {
         )}
         {d.data.attempts[0] && <details style={{ marginTop: 12 }}><summary>Engine command of attempt {d.data.attempts[0].number}</summary><pre className="cmd" style={{ marginTop: 8 }}>{d.data.attempts[0].command}</pre></details>}
       </Card>
+      <ObjectStatusCard mig={id} db={x.source_name} />
       <WatchedTables mig={id} db={x.source_name} canEdit={can("operator") && !view.data?.migration.fixture} />
       <Card title="Logs for this database" actions={d.data.attempts.length > 1 ? (
         <label className="row small" style={{ gap: 6 }}>Attempt

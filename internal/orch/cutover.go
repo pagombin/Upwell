@@ -829,7 +829,7 @@ func (o *Orchestrator) verifyPhase(ctx context.Context, m Migration, op *Operati
 	total := 0
 	var seqErrs []string
 	for _, d := range inc {
-		n, err := pgpack.SyncSequences(ctx, src.WithDB(d.SourceName), dst.WithDB(d.TargetName))
+		n, err := pgpack.SyncSequences(ctx, src.WithDB(d.SourceName), dst.WithDB(d.TargetName), o.scopeOf(ctx, m, src, d))
 		if err != nil {
 			op.LogDB("error", d.SourceName, "sequence sync failed: %v", err)
 			seqErrs = append(seqErrs, fmt.Sprintf("%s: %v", d.SourceName, err))
@@ -873,7 +873,7 @@ func (o *Orchestrator) verifyPhase(ctx context.Context, m Migration, op *Operati
 		res, err := pgpack.Verify(ctx, pgpack.VerifyInput{Source: src.WithDB(d.SourceName), Target: dst.WithDB(d.TargetName), TargetMaint: dst, Origin: d.OriginName,
 			HeartbeatRequired: hbOn, Offline: offline, HeartbeatToken: cur.HBToken, HBBeforeLSN: cur.HBBeforeLSN, OriginLSN: cur.OriginLSN,
 			ExactCountMaxBytes: int64(v.Int("exact_count_max_mb")) << 20, ChecksumBudget: time.Duration(v.Int("verify_checksum_budget_seconds")) * time.Second, Database: d.SourceName,
-			FullLarge: full, ChunkBytes: int64(v.Int("verify_chunk_mb")) << 20, Workers: v.Int("verify_workers"), Tracker: chunkTracker{o: o, key: runKey},
+			FullLarge: full, ChunkBytes: int64(v.Int("verify_chunk_mb")) << 20, Workers: v.Int("verify_workers"), Tracker: chunkTracker{o: o, key: runKey}, Scope: o.scopeOf(ctx, m, src, d),
 			ChunkProgress: func(done, total int, table string) {
 				op.StepDetail("verify", fmt.Sprintf("verifying %s: %s, key range %d of %d", d.SourceName, table, done, total), (float64(dbi)+float64(done)/float64(max(total, 1)))/float64(max(ndb, 1)))
 			}})

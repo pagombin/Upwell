@@ -111,6 +111,10 @@ func (s *Server) register() {
 	s.add("POST", "/api/v1/migrations/{id}/watched", operator, "Watch a table", s.watchedAdd)
 	s.add("DELETE", "/api/v1/migrations/{id}/watched/{wid}", operator, "Stop watching a table", s.watchedRemove)
 	s.add("GET", "/api/v1/migrations/{id}/databases/{db}/tables", viewer, "Source tables of a database", s.sourceTables)
+	s.add("GET", "/api/v1/migrations/{id}/databases/{db}/objects", viewer, "Source objects a selection can name", s.dbObjects)
+	s.add("GET", "/api/v1/migrations/{id}/databases/{db}/objects/status", viewer, "Each source object's status on the target", s.dbObjectStatus)
+	s.add("GET", "/api/v1/migrations/{id}/databases/{db}/selection", viewer, "A database's object selection and what it leaves out", s.getSelection)
+	s.add("PUT", "/api/v1/migrations/{id}/databases/{db}/selection", operator, "Choose which objects of a database to migrate", s.putSelection)
 	s.add("PUT", "/api/v1/queue/order", operator, "Reorder the queue", s.queueOrder)
 	s.add("POST", "/api/v1/migrations/{id}/pause", operator, "Pause (stop every database, keep slots)", s.pause)
 	s.add("POST", "/api/v1/migrations/{id}/resume", operator, "Resume", s.resume)
@@ -587,6 +591,42 @@ func (s *Server) sourceTables(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return writeJSON(w, 200, ts)
+}
+
+func (s *Server) dbObjects(w http.ResponseWriter, r *http.Request) error {
+	objs, err := s.Orch.DatabaseObjects(r.Context(), r.PathValue("id"), r.PathValue("db"))
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, objs)
+}
+
+func (s *Server) dbObjectStatus(w http.ResponseWriter, r *http.Request) error {
+	st, err := s.Orch.ObjectStatuses(r.Context(), r.PathValue("id"), r.PathValue("db"))
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, st)
+}
+
+func (s *Server) getSelection(w http.ResponseWriter, r *http.Request) error {
+	p, err := s.Orch.SelectionOf(r.Context(), r.PathValue("id"), r.PathValue("db"))
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, p)
+}
+
+func (s *Server) putSelection(w http.ResponseWriter, r *http.Request) error {
+	var in pgpack.Selection
+	if err := decode(r, &in); err != nil {
+		return err
+	}
+	p, err := s.Orch.SetSelection(r.Context(), actor(r), r.PathValue("id"), r.PathValue("db"), in)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, 200, p)
 }
 
 // Saved log views (overnight item 10): named filter sets, per user, kept in

@@ -300,7 +300,7 @@ func (c *collector) sample(ctx context.Context, m Migration, dbs []Database) {
 			if err == nil {
 				var t *pgx.Conn
 				if t, err = pg.Connect(ctx, dst.WithDB(d.TargetName), 20*time.Second); err == nil {
-					diff, err = pgpack.SchemaDrift(ctx, s, t)
+					diff, err = pgpack.SchemaDrift(ctx, s, t, c.o.scopeOf(ctx, m, src, d))
 					t.Close(ctx)
 				} else {
 					err = fmt.Errorf("target: %w", err)

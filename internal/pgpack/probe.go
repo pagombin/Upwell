@@ -3,6 +3,7 @@ package pgpack
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -95,7 +96,15 @@ func (r *Runner) couldNotCheck(id, scope, db string, err error, ev map[string]an
 // limit values in order with the total number of rows, so a message can say
 // "250 tables, for example ..." instead of reporting the sample's size.
 func (p *probe) sample(c *pgx.Conn, q string, limit int, args ...any) ([]string, int) {
-	rows, err := pg.Query(p.ctx, c, `SELECT v, count(*) OVER () FROM (`+q+`) s(v) ORDER BY 1 LIMIT `+strconv.Itoa(limit), args...)
+	where := ""
+	if sc := p.r.scope; !sc.Empty() {
+		// Relations the object selection leaves out (D122): samples name
+		// relations as format('%I.%I').
+		n := len(args)
+		where = fmt.Sprintf(` WHERE v <> ALL($%d::text[]) AND NOT EXISTS (SELECT 1 FROM unnest($%d::text[]) x WHERE left(v, length(quote_ident(x)) + 1) = quote_ident(x) || '.')`, n+1, n+2)
+		args = append(append([]any{}, args...), nz(sc.Relations), nz(sc.Schemas))
+	}
+	rows, err := pg.Query(p.ctx, c, `SELECT v, count(*) OVER () FROM (`+q+`) s(v)`+where+` ORDER BY 1 LIMIT `+strconv.Itoa(limit), args...)
 	if err != nil {
 		p.fail(err)
 		return nil, 0

@@ -1,5 +1,22 @@
 # Upwell overnight build: progress
 
+## After the Anco migration (2026-12-09 and 10), branch `claude/new-session-agkd2d`
+
+Work from the customer bundles of 9 December and the recommendations written after them. Local clusters only (PostgreSQL 14 to 18), never a customer's.
+
+| Item | Status | Evidence |
+| --- | --- | --- |
+| Discovery listed no databases when one refused the user's connection | fixed (D117) | `TestDiscoverWithUnreachableDatabase` |
+| install.sh: `apt-cache policy` piped to `grep -q` failed under pipefail | fixed (D118) | `has_candidate` helper; `install.sh --check` |
+| Run again showed the old run's errors; extension in pg_catalog; restart dropped extension objects | fixed (D119) | `TestFreshStartReadsTheNewLogFromTheStart`, `TestExtensionInPgCatalog`, `TestRestartCleanupSkipsExtensionObjects` |
+| Client 18 restoring into a 16 target (`transaction_timeout`) | fixed (D120) | clients 14 to 18 side by side; the source's own version per launch; `TestEngineUsesSourceClientVersion`, `TestClientDirFor` |
+| Platform grants on extension objects failed the restore (`pg_buffercache_pages`) | fixed (D121) | engine upwell.13 (patch 0015); `TestCompatProviderExtensionsDedicatedUsers` failed with the customer's error on upwell.12, GO on upwell.13 |
+| Choose which objects of a database to migrate (R0.1) | done (D122) | engine upwell.14 (patch 0016: test_decoding honours the table filters); `TestResolveSelection`, `TestPreflightFollowsSelection`, `TestSelectionEndToEnd` (both plugins), `TestResumeKeepsSelection` |
+| Restart from zero dropped the whole target database when the target had its own table named like a left-out one | fixed (D122) | found by `TestSelectionEndToEnd`: the database was gone after the restart before, intact after |
+| pgcopydb keeps the closing quote of a quoted table name in its filters file, and builds array literals from names without escaping | worked around (D122) | names written unquoted; names it cannot carry are blocking problems with the fix |
+| Each object's status on the target (R0.2) | done (D123) | Objects list on the database page; `TestRestoreErrorsNameTheObject`, `TestSelectionEndToEnd` |
+
+
 ## Data safety after the base copy (Part 1 to 4 request, 2026-10-14), branch `claude/new-session-agkd2d`
 
 The request names `overnight-build-2`; that branch already exists, holds the earlier audit of 643e4c1 and is merged into `main`, and reusing it would need a force push, so this work continues on `claude/new-session-agkd2d`, which contains it. The audit document itself was not attached; its findings were fixed on `overnight-build-2` (sections below).

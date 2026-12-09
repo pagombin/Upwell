@@ -103,7 +103,7 @@ func (o *Orchestrator) preflightWorker(m Migration, op *Operation, runID, fp str
 	dbs, _ := o.ListDatabases(ctx, m.ID)
 	var pdbs []pgpack.DB
 	for _, d := range included(dbs) {
-		pdbs = append(pdbs, pgpack.DB{Source: d.SourceName, Target: d.TargetName, SlotName: d.SlotName, Origin: d.OriginName})
+		pdbs = append(pdbs, pgpack.DB{Source: d.SourceName, Target: d.TargetName, SlotName: d.SlotName, Origin: d.OriginName, Selection: d.Selection})
 	}
 	perm, _ := o.GetPermission(ctx, m.ID)
 	pp := pgpack.Permission{Present: perm != nil, Missing: perm.Missing()}

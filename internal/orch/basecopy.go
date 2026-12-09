@@ -87,7 +87,16 @@ func (o *Orchestrator) tidyTarget(ctx context.Context, m Migration, d Database, 
 			o.Event(ctx, m.ID, d.SourceName, "extension_grants", "info", fmt.Sprintf("%s: applied %d grant(s) on extension objects after the copy", d.SourceName, applied), nil)
 		}
 	}
-	done, err := pgpack.CopyReplicaIdentities(ctx, sc, tc)
+	var scope pgpack.Scope
+	if d.Selection.Mode != pgpack.SelectAll || len(d.Selection.Objects) > 0 {
+		r, err := pgpack.ResolveSelection(ctx, sc, d.Selection, nil)
+		if err != nil {
+			o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "resolving the object selection: %v", err)
+			return
+		}
+		scope = r.Scope
+	}
+	done, err := pgpack.CopyReplicaIdentities(ctx, sc, tc, scope)
 	if err != nil {
 		o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "copying replica identities to the target: %v", err)
 	}

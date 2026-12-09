@@ -164,7 +164,7 @@ func TestP1SequencesUnreadableAndDescending(t *testing.T) {
 	if r := seqCheck(); r.Level != check.Blocker || !strings.Contains(r.Message, "down_seq") {
 		t.Fatalf("descending sequence behind on the target: %s %s", r.Level, r.Message)
 	}
-	if n, err := pgpack.SyncSequences(ctx, srcConn.WithDB(db), dstConn.WithDB(db)); err != nil || n != 1 {
+	if n, err := pgpack.SyncSequences(ctx, srcConn.WithDB(db), dstConn.WithDB(db), pgpack.Scope{}); err != nil || n != 1 {
 		t.Fatalf("sync: %d, %v", n, err)
 	}
 	if v := q(t, dstConn, db, "SELECT last_value::text FROM down_seq"); v != "400" {
@@ -175,7 +175,7 @@ func TestP1SequencesUnreadableAndDescending(t *testing.T) {
 	if r := seqCheck(); r.Level != check.OK {
 		t.Fatalf("descending sequence past the source: %s %s", r.Level, r.Message)
 	}
-	if n, err := pgpack.SyncSequences(ctx, srcConn.WithDB(db), dstConn.WithDB(db)); err != nil || n != 0 {
+	if n, err := pgpack.SyncSequences(ctx, srcConn.WithDB(db), dstConn.WithDB(db), pgpack.Scope{}); err != nil || n != 0 {
 		t.Fatalf("sync lowered a sequence already past the source: %d, %v", n, err)
 	}
 	// A sequence the verifying role may not read: never "unused", never OK.
@@ -197,7 +197,7 @@ func TestP1SequencesUnreadableAndDescending(t *testing.T) {
 		t.Fatalf("unreadable sequence: %s %s", r.Level, r.Message)
 	}
 	t.Logf("unreadable: %s", r.Message)
-	if _, err := pgpack.SyncSequences(ctx, ro(srcConn), ro(dstConn)); err == nil {
+	if _, err := pgpack.SyncSequences(ctx, ro(srcConn), ro(dstConn), pgpack.Scope{}); err == nil {
 		t.Fatal("the sync reported success with a sequence it could not read")
 	}
 }

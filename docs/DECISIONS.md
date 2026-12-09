@@ -756,3 +756,43 @@ Tests:
 - `TestCompatProviderExtensionsDedicatedUsers`, the customer's setup: pg_buffercache and pg_stat_statements installed the platform's way (spikes/env/provider-extensions.sh marks them trusted, so their objects belong to the bootstrap superuser), DigitalOcean's grants WITH GRANT OPTION, pgcrypto, citext, hstore and uuid-ossp in real columns, dedicated users on both sides (source LOGIN REPLICATION with pg_read_all_data; target LOGIN CREATEDB CREATEROLE with the grant script), streaming writes and a cutover. upwell.12: the base copy failed with the customer's error. upwell.13: GO, data identical.
 - The harness reads each side as the migration's own users when they are set: with a dedicated target user the target's tables belong to that user (the restore runs --no-owner).
 
+
+## D122. Choose which objects of a database to migrate
+A migration carried every object of each database it included. Customers need to leave some out (an archive schema, a table the target already has, a function the target platform refuses) or migrate only some tables. Each database now has an object selection, set before the start (wizard, Databases step, "Objects" column; `PUT /api/v1/migrations/{id}/databases/{db}/selection`):
+
+- **Everything** (the default).
+- **Everything except** the ticked schemas, tables, views, materialized views, functions, procedures and triggers.
+- **Only** the ticked tables and schemas. Other kinds follow their tables.
+
+The selection is stored by name and resolved against the source's catalog at every launch, at verification and at a restart from zero, so an object created on the source later follows the same rule (`pgpack.ResolveSelection`). Resolving follows dependencies:
+- An object that needs something left out goes with it, and says why: a view or materialized view on a table left out, a trigger whose function is left out, a foreign key to a table left out, a partition's clone of a trigger or foreign key, a table's sequences.
+- An object that stays but cannot work without something left out is a **problem**: for example a column default or check constraint calling a function left out. A problem blocks preflight (`object_selection`, hard) and the launch, naming the object and what to keep.
+
+What the engine gets:
+- pgcopydb's filters file (`[exclude-schema]`, `[exclude-table]`, or `[include-only-table]`). Names are written unquoted: pgcopydb 0.18 keeps the closing quote of a quoted table name (`filtering.c`, `rellen` is one too long) and builds SQL array literals from the names without escaping them (the first run failed with `malformed array literal: "{skip",mine"}"`). Names those steps cannot carry (a dot in a schema name; a double quote, comma, brace, backslash, `=`, `;`, `#`, bracket, or a leading or trailing space) are problems, with the fix: rename, or leave out the whole schema.
+- The restore entries of the views, functions, procedures, triggers and constraints left out, through the skip list of patch 0015 (by OID, plus their ACL and COMMENT entries and a materialized view's data). A resume keeps the launch's filters and adds to its skip list, never shrinks it.
+- With `test_decoding`, the change stream used to ignore the filters: a left-out table's changes were applied on the target, failing the apply or, worse, changing the target's own table of that name. Patch 0016 (engine `0.18+upwell.14`) drops changes to filtered tables as they are decoded, and removes them from a TRUNCATE, which may name several tables (CASCADE included). `pgoutput` already filtered through its publication. A selection that leaves tables out therefore needs build upwell.14: preflight's `object_selection` check and the launch refuse an older engine, whatever the plugin (`auto` may choose test_decoding).
+
+Everything after the copy follows the selection: preflight's table checks and its target-conflict check (a target table named like a left-out one is the target's own, listed as "exists only on the target"); verification's table, column, index, constraint, trigger, view, function, partition, enum, replica identity, sequence and materialized view comparisons; schema drift while streaming; the sequence sync; the replica identity copy; and the restart-from-zero cleanup. A comparison whose selection cannot be resolved compares everything, so a left-out table shows as missing, never as verified.
+
+**Data-loss bug fixed on the way (found by the end-to-end test):** a restart from zero drops the target database when every relation in it has a source relation of the same name. With a left-out table that the target already had, the target's own table counted as "from the source", and the restart dropped the whole target database. The cleanup now counts only what the selection carries; the target's own table is kept, and so is the database. Before: `database "it_sel_e2e_1625" does not exist` right after the restart. After: the target's 7 rows are intact after the restart, the second base copy and the cutover.
+
+Tests:
+- `TestResolveSelection`: exclude and only modes; a view, a materialized view (and its data entry), a trigger, a foreign key and an owned sequence follow what they depend on; a default calling a left-out function is a problem; a procedure named with or without `IN`; a mixed-case table name; a name the filter file cannot carry is a problem unless its schema is left out; an unknown object is a problem.
+- `TestPreflightFollowsSelection`: a table without a replica identity blocks preflight until the selection leaves it out; a selection with a problem is a hard `object_selection` blocker; the selection is stored and returned with the database; the objects inventory lists schemas, tables and functions.
+- `TestSelectionEndToEnd` (pgoutput and test_decoding): the target already has its own `public.mine`; the selection leaves out `public.mine`, `app.skip` and the trigger function `app.trgf`. The view on `app.skip` and the trigger go with them. Changes to every table, then `TRUNCATE public.mine, app.keep2`: the target's own `public.mine` is untouched after the copy, the streaming, a restart from zero, the second copy and the cutover; verification says GO; the migrated tables are identical.
+- `TestEngineFiltersChanges` (unit): only upwell.14 and later are accepted with a selection that leaves tables out.
+- `TestResumeKeepsSelection` (unit): a resume keeps the launch's filters file and skip list and passes both to the engine.
+
+## D123. Each object's status on the target
+The database page has an Objects list: every schema object of the source database, with extensions as single entries, and its status from the catalogs of both sides (`GET .../databases/{db}/objects/status`):
+- **Deployed:** on the target, with the target's row estimate for tables.
+- **Pending:** not on the target yet, while the copy has not finished.
+- **Failed:** missing on the target after the copy finished, or after it failed. When the engine's log has a failed restore statement naming the object, the row opens to show the statement and PostgreSQL's error.
+- **Skipped:** left out by the object selection, with the reason.
+
+The status never comes from the log alone: the log supplies only the statement and error of an object the catalogs show missing.
+
+Tests:
+- `TestRestoreErrorsNameTheObject` (unit): pg_restore's "could not execute query" and "Command was" lines are paired and matched to the object the statement names, and not to a table of the same name in another schema.
+- `TestSelectionEndToEnd` reads the list after the base copy: the left-out objects are Skipped with their reasons, the migrated ones Deployed.

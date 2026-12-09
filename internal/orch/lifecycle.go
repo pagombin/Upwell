@@ -740,6 +740,28 @@ func (o *Orchestrator) launch(ctx context.Context, m Migration, d Database) erro
 			map[string]any{"extension": x.Name, "schema": x.Schema})
 	}
 	spec.ExcludeSchemas = exts.ExcludeSchemas
+	// D122: the database's object selection, resolved against the source
+	// as it is now (objects created since it was chosen follow the rule).
+	if d.Selection.Mode != pgpack.SelectAll || len(d.Selection.Objects) > 0 {
+		sel, err := o.resolveSelection(ctx, src, d, exts.ExcludeSchemas)
+		if err != nil {
+			done("failed: " + err.Error())
+			return o.dbFailed(ctx, m, d, engine.FailTransient, "resolving the object selection: "+err.Error())
+		}
+		if len(sel.Problems) > 0 {
+			done("failed: object selection")
+			return o.dbFailed(ctx, m, d, engine.FailPermanent, "The object selection for "+d.SourceName+" cannot be migrated as chosen: "+strings.Join(sel.Problems, "; ")+
+				". Upwell did not start the engine. Change the selection, then restart it from zero.")
+		}
+		if ver, verr := o.eng.Version(ctx); sel.FiltersINI != "" && (verr != nil || !pgpack.EngineFiltersChanges(ver)) {
+			done("failed: engine build")
+			return o.dbFailed(ctx, m, d, engine.FailPermanent, "The object selection for "+d.SourceName+" leaves tables out, and pgcopydb "+ver+" would still apply their changes on the target. Run install.sh again to build pgcopydb "+pgpack.EngineBuildRequired+", then restart it from zero.")
+		}
+		spec.Filters = sel.FiltersINI
+		spec.SkipItems = append(spec.SkipItems, sel.SkipItems...)
+		o.Event(ctx, m.ID, d.SourceName, "selection", "info", fmt.Sprintf("%s: %d objects left out of the migration by its object selection", d.SourceName, len(sel.Skipped)),
+			map[string]any{"skipped": sel.Skipped, "mode": d.Selection.Mode})
+	}
 	// D88: the clusters' addresses may have changed since preflight.
 	if _, _, err := o.SyncFirewall(ctx); err != nil {
 		o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "cluster firewall list: %v", err)
@@ -1175,7 +1197,7 @@ func (o *Orchestrator) RestartDatabase(ctx context.Context, a audit.Actor, id, d
 		return d, err
 	}
 	o.endAttempt(ctx, d, nil, "restart from zero by "+a.Username)
-	if err := resetTargetDB(ctx, spec); err != nil {
+	if err := resetTargetDB(ctx, spec, d.Selection); err != nil {
 		done("failed: " + err.Error())
 		return d, err
 	}
@@ -1197,12 +1219,28 @@ func (o *Orchestrator) RestartDatabase(ctx context.Context, a audit.Actor, id, d
 
 // resetTargetDB drops the migrated objects: the whole database when it holds
 // only what came from the source, else only the source's relations.
-func resetTargetDB(ctx context.Context, spec engine.DatabaseSpec) error {
+// A relation the object selection leaves out is not the migration's: the
+// target's own table of that name is kept, and keeps the database (D122).
+func resetTargetDB(ctx context.Context, spec engine.DatabaseSpec, sel pgpack.Selection) error {
 	src, err := pg.Connect(ctx, spec.SourceConn.WithDB(spec.Source), time.Minute)
 	if err != nil {
 		return err
 	}
 	srcRels, err := pgpack.MigratedRelations(ctx, src, false)
+	if err == nil && (sel.Mode != pgpack.SelectAll || len(sel.Objects) > 0) {
+		var res pgpack.Resolved
+		if res, err = pgpack.ResolveSelection(ctx, src, sel, nil); err == nil {
+			kept := srcRels[:0]
+			for _, r := range srcRels {
+				if res.Scope.Keeps(r) {
+					kept = append(kept, r)
+				}
+			}
+			srcRels = kept
+		} else {
+			err = fmt.Errorf("resolving the object selection, so nothing was dropped: %w", err)
+		}
+	}
 	src.Close(ctx)
 	if err != nil {
 		return fmt.Errorf("listing the source's relations: %w", err)

@@ -53,6 +53,9 @@ type DatabaseSpec struct {
 	// management extension, D76). Written to the run directory's filters
 	// file at the start, and reused from it on resume.
 	ExcludeSchemas []string
+	// Filters is the whole filters file when a selection leaves out more
+	// than schemas (D122); it replaces the one ExcludeSchemas would write.
+	Filters string
 	// ClientBinDir holds the PostgreSQL client tools the engine runs
 	// (pg_dump, pg_restore, psql): the source's own major version (D120).
 	// Empty: whichever are first on the PATH.

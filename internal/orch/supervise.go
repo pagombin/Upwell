@@ -532,7 +532,7 @@ func (o *Orchestrator) autoRestart(ctx context.Context, m Migration, d Database,
 	spec, err := o.dbSpec(ctx, m, cur)
 	if err == nil {
 		if _, err = o.eng.Cleanup(ctx, spec, engine.CleanupOptions{RemoveWorkDir: true}); err == nil {
-			err = resetTargetDB(ctx, spec)
+			err = resetTargetDB(ctx, spec, cur.Selection)
 		}
 	}
 	if err == nil {

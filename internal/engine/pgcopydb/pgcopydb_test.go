@@ -172,7 +172,7 @@ func TestPlanExcludeSchemas(t *testing.T) {
 	if !strings.Contains(strings.Join(p.Args, " "), "--filters "+filters) {
 		t.Fatalf("no --filters: %v", p.Args)
 	}
-	if err := writeFilters(d.RunDir, d.ExcludeSchemas); err != nil {
+	if err := writeFilters(d.RunDir, d); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(filters)
@@ -213,5 +213,55 @@ func TestPlanSplitResume(t *testing.T) {
 	d.SplitLarger = "50GB"
 	if p, _ := e.Plan(d, false); !strings.Contains(strings.Join(p.Args, " "), "--split-tables-larger-than 50GB") {
 		t.Fatalf("explicit size not passed: %v", p.Args)
+	}
+}
+
+// D122: a resume rebuilds the spec, and the restore it continues must still
+// leave out what the launch's selection left out: the skip list is kept
+// (with anything new added), the selection's filters file is not replaced,
+// and the resume plan names both.
+func TestResumeKeepsSelection(t *testing.T) {
+	r, err := runner.New("local", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &Engine{Binary: "pgcopydb", Runner: r}
+	d := spec()
+	d.RunDir = t.TempDir()
+	d.Filters = "[exclude-table]\n\"app\".\"t\"\n"
+	d.SkipItems = []string{"oid 1255 100", "name app FUNCTION f() o"}
+	p, err := e.Plan(d, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRunFiles(p, d); err != nil {
+		t.Fatal(err)
+	}
+	d.Filters, d.SkipItems = "", []string{"name public ACL x"}
+	rp, err := e.Plan(d, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRunFiles(rp, d); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(d.RunDir, skipItemsFile))
+	for _, want := range []string{"oid 1255 100\n", "name app FUNCTION f() o\n", "name public ACL x\n"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("skip items after resume %q lack %q", b, want)
+		}
+	}
+	f, _ := os.ReadFile(filepath.Join(d.RunDir, filtersFile))
+	if string(f) != "[exclude-table]\n\"app\".\"t\"\n" {
+		t.Errorf("filters after resume %q", f)
+	}
+	if !strings.Contains(strings.Join(rp.Args, " "), "--filters") || rp.Env["PGCOPYDB_SKIP_ITEMS_FILE"] == "" {
+		t.Errorf("resume plan %v env %v", rp.Args, rp.Env)
+	}
+	// A resume with no skip list of its own still names the launch's.
+	d.SkipItems = nil
+	rp, _ = e.Plan(d, true)
+	if rp.Env["PGCOPYDB_SKIP_ITEMS_FILE"] == "" {
+		t.Errorf("resume without items dropped the skip file: %v", rp.Env)
 	}
 }

@@ -2,7 +2,7 @@
 
 `deploy/install.sh` builds pgcopydb from the `PGCOPYDB_TAG` tag with every
 `*.patch` here applied, as version `PGCOPYDB_BUILD` (for example
-`0.18+upwell.13`). Upwell refuses online migrations with any other build
+`0.18+upwell.14`). Upwell refuses online migrations with any other build
 (preflight check `engine_commit_order`, and again at each launch).
 
 | Patch | Why |
@@ -22,6 +22,7 @@
 | `0013-log-a-flushing-target-at-debug-level.patch` | "The target's replication origin is at …, before the last COMMIT applied" is routine under load (the target flushes a moment after the COMMIT answers) and was three lines in four of a busy day's log; it is now a debug message (D115). |
 | `0014-truncate-every-relation-of-a-truncate.patch` | A TRUNCATE lists every relation it empties (the partitions of a partitioned table, "TRUNCATE a, b", the tables reached by CASCADE), and only the first was kept: the target kept the others' rows (upstream v0.18 bug, both plugins). Each relation is now truncated, with CASCADE on the target, which reaches only tables the source truncated in the same command (D115). |
 | `0015-leave-out-restore-items-named-by-upwell.patch` | `PGCOPYDB_SKIP_ITEMS_FILE` names restore entries to leave out, by source OID or by exact restore-list name, and each one left out is logged. Upwell uses it for the grants a platform changed on extension objects (DigitalOcean's `doadmin_group` on `pg_buffercache_pages`), which a migration user who is not the target's superuser may not replay; Upwell applies them after the copy where the target allows (D121). |
+| `0016-filter-tables-in-test-decoding-cdc.patch` | With `test_decoding`, the change stream left out no table: a table excluded with `[exclude-table]`, `[exclude-schema]` or outside `[include-only-table]` was not copied, but its changes were applied on the target (the apply stopped on the missing table, or changed a target table of the same name). Changes to filtered tables are now dropped as they are decoded, and a TRUNCATE (including one with CASCADE) keeps only the migrated tables. `pgoutput` already filtered through its publication (D122). |
 
 ## Reproducing the loss
 

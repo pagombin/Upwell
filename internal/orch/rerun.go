@@ -118,7 +118,7 @@ func (o *Orchestrator) Rerun(ctx context.Context, a audit.Actor, id, key string,
 				return
 			}
 			if !opts.KeepTarget {
-				if err := resetTargetDB(bg, spec); err != nil {
+				if err := resetTargetDB(bg, spec, d.Selection); err != nil {
 					fail(step, err)
 					return
 				}

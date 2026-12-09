@@ -34,6 +34,8 @@ type VerifyInput struct {
 	Workers       int
 	Tracker       ChunkTracker
 	ChunkProgress ChunkProgress
+	// Scope is what the database's object selection leaves out (D122).
+	Scope Scope
 }
 
 // VerifyResult is one database's verification.
@@ -58,7 +60,7 @@ type tableInfo struct {
 	FullNoKey bool
 }
 
-func listTables(ctx context.Context, c *pgx.Conn) (map[string]tableInfo, error) {
+func listTables(ctx context.Context, c *pgx.Conn, scope Scope) (map[string]tableInfo, error) {
 	// A partitioned parent has no storage of its own: its size is its
 	// partitions', so the budget orders it correctly. The column signature
 	// includes NOT NULL, identity and generated expressions and defaults.
@@ -81,7 +83,9 @@ func listTables(ctx context.Context, c *pgx.Conn) (map[string]tableInfo, error) 
 		if err := rows.Scan(&t.Name, &t.Bytes, &t.Est, &t.Columns, &t.FullNoKey); err != nil {
 			return nil, err
 		}
-		out[t.Name] = t
+		if scope.Keeps(t.Name) {
+			out[t.Name] = t
+		}
 	}
 	return out, rows.Err()
 }
@@ -90,7 +94,7 @@ func listTables(ctx context.Context, c *pgx.Conn) (map[string]tableInfo, error) 
 // constraints (validated or not), triggers, views, materialized views and
 // functions, as comparable strings keyed by kind. NOT NULL constraints are in
 // the column signature (PostgreSQL 18 also lists them in pg_constraint).
-func schemaObjects(ctx context.Context, c *pgx.Conn) (map[string]map[string]bool, error) {
+func schemaObjects(ctx context.Context, c *pgx.Conn, scope Scope) (map[string]map[string]bool, error) {
 	const userNS = `n.nspname NOT IN ('pg_catalog','information_schema','upwell') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'`
 	queries := map[string]string{
 		"index": `SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid=i.indrelid JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -120,11 +124,27 @@ func schemaObjects(ctx context.Context, c *pgx.Conn) (map[string]map[string]bool
 		}
 		m := map[string]bool{}
 		for _, v := range vals {
-			m[v] = true
+			if scopeKeeps(scope, kind, v) {
+				m[v] = true
+			}
 		}
 		out[kind] = m
 	}
 	return out, nil
+}
+
+// scopeKeeps reports whether a schemaObjects value of kind is inside the
+// object selection's scope (D122).
+func scopeKeeps(s Scope, kind, v string) bool {
+	switch kind {
+	case "index":
+		return s.KeepsIndex(v)
+	case "view":
+		return len(v) < 2 || s.Keeps(v[2:])
+	case "enum":
+		return Scope{QSchemas: s.QSchemas}.Keeps(v)
+	}
+	return s.Keeps(v)
 }
 
 // replicaIdentitySQL lists the tables whose replica identity is not the
@@ -139,7 +159,7 @@ const replicaIdentitySQL = `SELECT format('%I.%I', n.nspname, c.relname)||' '||c
 // identity where it is not the default (D112). pgcopydb builds the indexes
 // itself and leaves out pg_dump's "REPLICA IDENTITY USING INDEX", so those
 // tables kept the default on the target. It returns what it changed.
-func CopyReplicaIdentities(ctx context.Context, src, dst *pgx.Conn) ([]string, error) {
+func CopyReplicaIdentities(ctx context.Context, src, dst *pgx.Conn, scope Scope) ([]string, error) {
 	const q = `SELECT format('%I.%I', n.nspname, c.relname), c.relreplident::text,
 			COALESCE((SELECT format('%I', ic.relname) FROM pg_index i JOIN pg_class ic ON ic.oid=i.indexrelid WHERE i.indrelid=c.oid AND i.indisreplident), '')
 		FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
@@ -176,7 +196,7 @@ func CopyReplicaIdentities(ctx context.Context, src, dst *pgx.Conn) ([]string, e
 	}
 	var done []string
 	for _, w := range want {
-		if got[w] {
+		if got[w] || !scope.Keeps(w.table) {
 			continue
 		}
 		var clause string
@@ -312,8 +332,8 @@ func Verify(ctx context.Context, in VerifyInput) (VerifyResult, error) {
 	}
 
 	// 3. Schema: tables and columns.
-	st, err1 := listTables(ctx, src)
-	dt, err2 := listTables(ctx, dst)
+	st, err1 := listTables(ctx, src, in.Scope)
+	dt, err2 := listTables(ctx, dst, in.Scope)
 	if err1 != nil || err2 != nil {
 		add(vres("schema", db, check.Blocker, "Schema matches", fmt.Sprintf("Could not list tables: %v %v", err1, err2), map[string]any{}))
 		return finish(out), nil
@@ -349,8 +369,8 @@ func Verify(ctx context.Context, in VerifyInput) (VerifyResult, error) {
 		add(vres("schema", db, check.OK, "Schema matches", fmt.Sprintf("All %d tables exist on the target with the same columns.", len(st)), ev))
 	}
 	// Indexes, constraints, triggers, views and functions.
-	so, e1 := schemaObjects(ctx, src)
-	do, e2 := schemaObjects(ctx, dst)
+	so, e1 := schemaObjects(ctx, src, in.Scope)
+	do, e2 := schemaObjects(ctx, dst, in.Scope)
 	if e1 != nil || e2 != nil {
 		add(vres("schema_objects", db, check.Blocker, "Indexes, constraints and other objects match", fmt.Sprintf("Could not list schema objects: %v %v", e1, e2), map[string]any{}))
 	} else {
@@ -531,6 +551,15 @@ func Verify(ctx context.Context, in VerifyInput) (VerifyResult, error) {
 	// (from data already verified above) brings it level.
 	mvs, err := pg.QueryStrings(ctx, src, `SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
 		WHERE c.relkind='m' AND c.relispopulated AND n.nspname NOT IN ('pg_catalog','information_schema','upwell') ORDER BY 1`)
+	if err == nil && !in.Scope.Empty() {
+		kept := mvs[:0]
+		for _, mv := range mvs {
+			if in.Scope.Keeps(mv) {
+				kept = append(kept, mv)
+			}
+		}
+		mvs = kept
+	}
 	if err != nil {
 		add(vres("materialized_views", db, check.Blocker, "Materialized views match", "Could not list materialized views: "+err.Error(), map[string]any{}))
 	} else if len(mvs) > 0 {
@@ -577,7 +606,7 @@ func Verify(ctx context.Context, in VerifyInput) (VerifyResult, error) {
 	}
 
 	// 5. Sequences.
-	seqDiff, nseq, err := compareSequences(ctx, src, dst)
+	seqDiff, nseq, err := compareSequences(ctx, src, dst, in.Scope)
 	ev = map[string]any{"sequences": nseq, "behind": seqDiff}
 	switch {
 	case err != nil:
@@ -605,7 +634,7 @@ type seqVal struct {
 	desc bool
 }
 
-func sequenceValues(ctx context.Context, c *pgx.Conn) (map[string]seqVal, error) {
+func sequenceValues(ctx context.Context, c *pgx.Conn, scope Scope) (map[string]seqVal, error) {
 	// pg_sequences shows last_value NULL both for a sequence never called
 	// and for one the user may not read (F4): the second is not "unused".
 	rows, err := pg.Query(ctx, c, `SELECT format('%I.%I', schemaname, sequencename), last_value, start_value, increment_by < 0,
@@ -623,6 +652,9 @@ func sequenceValues(ctx context.Context, c *pgx.Conn) (map[string]seqVal, error)
 		var desc, readable bool
 		if err := rows.Scan(&n, &last, &start, &desc, &readable); err != nil {
 			return nil, err
+		}
+		if !scope.Keeps(n) {
+			continue
 		}
 		if !readable {
 			unreadable = append(unreadable, n)
@@ -659,12 +691,12 @@ func behind(s, t seqVal) bool {
 	return t.v < s.v
 }
 
-func compareSequences(ctx context.Context, src, dst *pgx.Conn) ([]string, int, error) {
-	s, err := sequenceValues(ctx, src)
+func compareSequences(ctx context.Context, src, dst *pgx.Conn, scope Scope) ([]string, int, error) {
+	s, err := sequenceValues(ctx, src, scope)
 	if err != nil {
 		return nil, 0, err
 	}
-	d, err := sequenceValues(ctx, dst)
+	d, err := sequenceValues(ctx, dst, scope)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -682,7 +714,7 @@ func compareSequences(ctx context.Context, src, dst *pgx.Conn) ([]string, int, e
 
 // SyncSequences raises every target sequence to the source's value when it is
 // behind (a safety net: the engine syncs them at the end position too).
-func SyncSequences(ctx context.Context, srcC, dstC pg.Conn) (int, error) {
+func SyncSequences(ctx context.Context, srcC, dstC pg.Conn, scope Scope) (int, error) {
 	src, err := pg.Connect(ctx, srcC, time.Minute)
 	if err != nil {
 		return 0, err
@@ -693,11 +725,11 @@ func SyncSequences(ctx context.Context, srcC, dstC pg.Conn) (int, error) {
 		return 0, err
 	}
 	defer dst.Close(ctx)
-	sv, err := sequenceValues(ctx, src)
+	sv, err := sequenceValues(ctx, src, scope)
 	if err != nil {
 		return 0, err
 	}
-	dv, err := sequenceValues(ctx, dst)
+	dv, err := sequenceValues(ctx, dst, scope)
 	if err != nil {
 		return 0, err
 	}
@@ -779,12 +811,12 @@ func WriteActivity(ctx context.Context, c pg.Conn) (Activity, error) {
 // tables and their columns (a new partition, an added column) and enum
 // labels (a value added on the source makes the engine's apply fail). It
 // reads only the catalogs, so it is cheap enough to run while streaming.
-func SchemaDrift(ctx context.Context, src, dst *pgx.Conn) ([]string, error) {
-	st, err := listTables(ctx, src)
+func SchemaDrift(ctx context.Context, src, dst *pgx.Conn, scope Scope) ([]string, error) {
+	st, err := listTables(ctx, src, scope)
 	if err != nil {
 		return nil, err
 	}
-	dt, err := listTables(ctx, dst)
+	dt, err := listTables(ctx, dst, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -815,7 +847,7 @@ func SchemaDrift(ctx context.Context, src, dst *pgx.Conn) ([]string, error) {
 		havePart[x] = true
 	}
 	for _, x := range sp {
-		if !havePart[x] {
+		if !havePart[x] && scope.Keeps(x) {
 			name, _, _ := strings.Cut(x, " ")
 			out = append(out, "partition "+name+" exists only on the source")
 		}
@@ -836,7 +868,7 @@ func SchemaDrift(ctx context.Context, src, dst *pgx.Conn) ([]string, error) {
 		have[x] = true
 	}
 	for _, x := range se {
-		if !have[x] {
+		if !have[x] && scopeKeeps(scope, "enum", x) {
 			name, _, _ := strings.Cut(x, " ")
 			out = append(out, "enum "+name+" has different values")
 		}

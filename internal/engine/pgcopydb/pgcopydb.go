@@ -88,11 +88,51 @@ var plainName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]*$`)
 
 // writeFilters writes pgcopydb's --filters file leaving out whole schemas.
 // With none it leaves an existing file alone: a resume reuses it.
-func writeFilters(runDir string, schemas []string) error {
-	if len(schemas) == 0 {
+func writeFilters(runDir string, d engine.DatabaseSpec) error {
+	if d.Filters != "" {
+		return os.WriteFile(filepath.Join(runDir, filtersFile), []byte(d.Filters), 0o640)
+	}
+	if len(d.ExcludeSchemas) == 0 {
 		return nil
 	}
-	return os.WriteFile(filepath.Join(runDir, filtersFile), []byte("[exclude-schema]\n"+strings.Join(schemas, "\n")+"\n"), 0o640)
+	return os.WriteFile(filepath.Join(runDir, filtersFile), []byte("[exclude-schema]\n"+strings.Join(d.ExcludeSchemas, "\n")+"\n"), 0o640)
+}
+
+// writeRunFiles writes the filters, skip-items and split files a run reads.
+// A resume keeps the launch's filters (pgcopydb keeps them in its catalog)
+// and adds to the launch's skip list, never shrinks it (D122).
+func writeRunFiles(p engine.RunPlan, d engine.DatabaseSpec) error {
+	if !p.Resume {
+		if err := writeFilters(p.RunDir, d); err != nil {
+			return err
+		}
+	}
+	items := d.SkipItems
+	path := filepath.Join(p.RunDir, skipItemsFile)
+	if p.Resume {
+		if b, err := os.ReadFile(path); err == nil {
+			seen := map[string]bool{}
+			var merged []string
+			for _, l := range append(strings.Split(strings.TrimRight(string(b), "\n"), "\n"), items...) {
+				if l != "" && !seen[l] {
+					seen[l] = true
+					merged = append(merged, l)
+				}
+			}
+			items = merged
+		}
+	}
+	if len(items) > 0 {
+		if err := os.WriteFile(path, []byte(strings.Join(items, "\n")+"\n"), 0o640); err != nil {
+			return err
+		}
+	}
+	if !p.Resume && d.SplitLarger != "" && d.SplitLarger != "off" && d.SplitLarger != "auto" {
+		if err := os.WriteFile(filepath.Join(p.RunDir, splitFile), []byte(d.SplitLarger+"\n"), 0o640); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Plan builds the exact command. It never uses --host/--port (PC12).
@@ -131,7 +171,10 @@ func (e *Engine) Plan(d engine.DatabaseSpec, resume bool) (engine.RunPlan, error
 	// Schemas left out of the copy (D76). pgcopydb keeps its filters in its
 	// catalog, so a resume passes the same file again.
 	filters := filepath.Join(d.RunDir, filtersFile)
-	if len(d.ExcludeSchemas) > 0 {
+	if d.Filters != "" {
+		// A selection (D122): names were checked when it was resolved.
+		args = append(args, "--filters", filters)
+	} else if len(d.ExcludeSchemas) > 0 {
 		for _, n := range d.ExcludeSchemas {
 			if !plainName.MatchString(n) {
 				return engine.RunPlan{}, fmt.Errorf("schema %q cannot be left out of the copy: only plain names are supported", n)
@@ -189,6 +232,8 @@ func (e *Engine) Plan(d engine.DatabaseSpec, resume bool) (engine.RunPlan, error
 	// Patch 0015: restore entries to leave out, written by Start (D121).
 	if len(d.SkipItems) > 0 {
 		env["PGCOPYDB_SKIP_ITEMS_FILE"] = filepath.Join(d.RunDir, skipItemsFile)
+	} else if _, err := os.Stat(filepath.Join(d.RunDir, skipItemsFile)); err == nil && resume {
+		env["PGCOPYDB_SKIP_ITEMS_FILE"] = filepath.Join(d.RunDir, skipItemsFile)
 	}
 	// No PGOPTIONS: a pooler such as PgBouncer refuses startup options, and
 	// pgcopydb already sets synchronous_commit, maintenance_work_mem and the
@@ -206,18 +251,8 @@ func (e *Engine) Start(ctx context.Context, p engine.RunPlan, d engine.DatabaseS
 	if err := pg.WritePassFile(p.PassFile, d.SourceConn, d.TargetConn); err != nil {
 		return err
 	}
-	if err := writeFilters(p.RunDir, d.ExcludeSchemas); err != nil {
+	if err := writeRunFiles(p, d); err != nil {
 		return err
-	}
-	if len(d.SkipItems) > 0 {
-		if err := os.WriteFile(filepath.Join(p.RunDir, skipItemsFile), []byte(strings.Join(d.SkipItems, "\n")+"\n"), 0o640); err != nil {
-			return err
-		}
-	}
-	if !p.Resume && d.SplitLarger != "" && d.SplitLarger != "off" && d.SplitLarger != "auto" {
-		if err := os.WriteFile(filepath.Join(p.RunDir, splitFile), []byte(d.SplitLarger+"\n"), 0o640); err != nil {
-			return err
-		}
 	}
 	return e.Runner.Start(ctx, runner.Spec{Instance: p.Instance, Binary: p.Binary, Args: p.Args, Env: p.Env, RunDir: p.RunDir, LogFile: p.LogFile})
 }

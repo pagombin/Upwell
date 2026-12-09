@@ -27,6 +27,8 @@ import (
 type DB struct {
 	Source, Target   string
 	SlotName, Origin string
+	// Selection is the database's object selection (D122).
+	Selection Selection
 }
 
 // Permission is the customer permission record summary.
@@ -72,6 +74,7 @@ func cd(id, scope, title, failsAs string) check.Definition {
 // Catalog lists every check this pack runs.
 var Catalog = []check.Definition{
 	cd("customer_permission", check.ScopeMigration, "Customer permission recorded", "hard"),
+	cd("object_selection", check.ScopeDatabase, "Object selection can be migrated as chosen", "hard"),
 	cd("tools", check.ScopeHost, "Engine and client tools installed", "hard"),
 	cd("engine_version", check.ScopeHost, "Engine version supports this migration", "hard"),
 	cd("engine_commit_order", check.ScopeHost, "Engine applies overlapping transactions", "hard"),
@@ -154,6 +157,9 @@ type Runner struct {
 	srcErr, dstErr   error
 	walRateBps       float64
 	totalSourceBytes int64
+	// scope is what the current database's selection leaves out: table
+	// samples skip it (D122).
+	scope Scope
 }
 
 // streamingOnly are the checks an offline migration does not need: it
@@ -730,6 +736,9 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 		return
 	}
 	defer sc.Close(ctx)
+	r.scope = Scope{}
+	defer func() { r.scope = Scope{} }()
+	r.selectionCheck(ctx, sc, d)
 
 	// Replication-protocol connection.
 	t = time.Now()
@@ -949,7 +958,11 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	}
 	srcSet := map[string]bool{}
 	for _, o := range srcObjs {
-		srcSet[o] = true
+		// A relation the object selection leaves out is not copied: the
+		// target's own of that name stays untouched (D122).
+		if r.scope.Keeps(o) {
+			srcSet[o] = true
+		}
 	}
 	var conflicts, extra []string
 	for _, o := range dstObjs {
@@ -1416,7 +1429,7 @@ var engineVersionRe = regexp.MustCompile(`^v?(\d+)\.(\d+)`)
 
 // EngineBuildRequired is the pgcopydb build deploy/install.sh makes: the
 // v0.18 tag with the patches in deploy/pgcopydb.
-const EngineBuildRequired = "0.18+upwell.13"
+const EngineBuildRequired = "0.18+upwell.14"
 
 var enginePatchRe = regexp.MustCompile(`\+upwell\.(\d+)`)
 
@@ -1433,6 +1446,17 @@ func EngineApplyUnthrottled(v string) bool {
 	}
 	n, _ := strconv.Atoi(m[1])
 	return n >= 5
+}
+
+// EngineFiltersChanges reports whether the build drops changes to tables
+// its filters leave out under test_decoding too (patch 0016, D122).
+func EngineFiltersChanges(v string) bool {
+	m := enginePatchRe.FindStringSubmatch(v)
+	if m == nil {
+		return false
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n >= 14
 }
 
 func EngineCommitOrderFixed(v string) bool {
