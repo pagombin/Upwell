@@ -1167,6 +1167,28 @@ var originFuncs = []string{
 	"pg_replication_origin_xact_reset()", "pg_replication_origin_advance(text,pg_lsn)", "pg_replication_origin_progress(text,boolean)",
 }
 
+// GrantsLostWithDatabase lists the privileges on pg_catalog functions that the
+// connected database's own catalog gives to ordinary roles, such as the
+// platform's grants on the pg_replication_origin_* functions (D142). Function
+// grants are per database: dropping the database loses them, a new one has
+// only what its template had, and a migration user that is not a superuser
+// cannot give them back. Empty for a superuser, who needs none of them.
+func GrantsLostWithDatabase(ctx context.Context, c *pgx.Conn) ([]string, error) {
+	var super bool
+	if err := pg.QueryRow(ctx, c, `SELECT rolsuper FROM pg_roles WHERE rolname = current_user`).Scan(&super); err != nil {
+		return nil, err
+	}
+	if super {
+		return nil, nil
+	}
+	// Grantees below FirstNormalObjectId are PUBLIC and the predefined
+	// roles, whose grants every database gets from initdb.
+	return pg.QueryStrings(ctx, c, `SELECT DISTINCT format('EXECUTE on %s to %s', p.oid::regprocedure, pg_get_userbyid(a.grantee))
+		FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a
+		WHERE p.pronamespace = 'pg_catalog'::regnamespace AND a.grantee >= 16384 AND a.grantee <> p.proowner
+		ORDER BY 1`)
+}
+
 // TargetApplyPrivileges checks what pgcopydb's apply needs on the target
 // (F1). Any failed query is returned as an error: the caller must treat the
 // privileges as unconfirmed, never as present or missing.

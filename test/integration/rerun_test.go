@@ -59,8 +59,14 @@ func TestRerunInPlace(t *testing.T) {
 		t.Fatalf("database after rerun: %s, base copy done %v", d.State, d.BaseCopyDone)
 	}
 	noLeftovers(t, short)
-	if n := q(t, dstConn, "defaultdb", "SELECT count(*)::text FROM pg_database WHERE datname='"+a+"'"); n != "0" {
-		t.Fatalf("the target database was not reset (%s)", n)
+	// D142: the target database has the platform's grants of its own (the
+	// test target's doadmin is not a superuser), so the reset keeps it and
+	// drops what came from the source.
+	if n := q(t, dstConn, "defaultdb", "SELECT count(*)::text FROM pg_database WHERE datname='"+a+"'"); n != "1" {
+		t.Fatalf("the target database was dropped (%s)", n)
+	}
+	if n := q(t, dstConn, a, "SELECT count(*)::text FROM pg_class WHERE relname IN ('orders', 'items')"); n != "0" {
+		t.Fatalf("the target database was not reset (%s of its tables left)", n)
 	}
 	var runs []orch.Run
 	e.do("GET", "/api/v1/runs", nil, &runs, 200)

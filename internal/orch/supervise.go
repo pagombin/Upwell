@@ -12,6 +12,7 @@ import (
 
 	"github.com/pagombin/upwell/internal/engine"
 	"github.com/pagombin/upwell/internal/pg"
+	"github.com/pagombin/upwell/internal/runner"
 	"github.com/pagombin/upwell/internal/store"
 )
 
@@ -284,6 +285,26 @@ func (o *Orchestrator) superviseDB(ctx context.Context, m Migration, d Database)
 			o.afterExit(ctx, m, d, engine.FailBaseCopy, reason)
 			return
 		}
+		// D140 (R7.1, Anco failure 14): the copy runs in a process of its own
+		// beside the streaming ones. When it dies and nothing reaches the log
+		// (there, the log scanner was blind after Run again), the receiver
+		// keeps the unit alive and the database stayed in Base copy. The
+		// processes say it: streaming started, the copy process is gone, and
+		// the engine never enabled the apply, which the copy does just before
+		// it exits.
+		if !d.BaseCopyDone {
+			if cw, ok := o.eng.(engine.CopyWatcher); ok && cw.CopyProcessGone(runner.ProcTitles(st.Procs)) {
+				if pr, err := o.eng.Observe(ctx, plan, spec); err == nil && !pr.ApplyEnabled {
+					// An error in the log would have been handled just above.
+					reason := "the engine's copy process exited before the base copy finished, while its streaming processes kept running; the engine logged no error, so its log may not show the cause"
+					o.Event(ctx, m.ID, d.SourceName, "base_copy_failed", "critical", "The base copy of "+d.SourceName+" failed: "+reason+". Stopping the unit.", map[string]any{"processes": runner.ProcTitles(st.Procs)})
+					o.mustStop(ctx, m, d, "copy process gone")
+					o.endAttempt(ctx, d, nil, "base copy failed: "+reason)
+					o.afterExit(ctx, m, d, engine.FailBaseCopy, reason)
+					return
+				}
+			}
+		}
 		pr, err := o.eng.Observe(ctx, plan, spec)
 		if err != nil {
 			return
@@ -532,7 +553,9 @@ func (o *Orchestrator) autoRestart(ctx context.Context, m Migration, d Database,
 	spec, err := o.dbSpec(ctx, m, cur)
 	if err == nil {
 		if _, err = o.eng.Cleanup(ctx, spec, engine.CleanupOptions{RemoveWorkDir: true}); err == nil {
-			err = resetTargetDB(ctx, spec, cur.Selection)
+			if err = o.clearRunState(ctx, m, cur); err == nil {
+				err = resetTargetDB(ctx, spec, cur.Selection)
+			}
 		}
 	}
 	if err == nil {

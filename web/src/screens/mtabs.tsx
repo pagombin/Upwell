@@ -40,6 +40,7 @@ export function DatabaseScreen() {
   const { can } = useSession();
   const { run, busy } = useAction();
   const [restart, setRestart] = useState(false);
+  const [exclude, setExclude] = useState(false);
   const [att, setAtt] = useState("");
   const now = useNow(5000);
   if (d.error) return <ErrorState error={d.error} retry={d.refresh} />;
@@ -49,6 +50,8 @@ export function DatabaseScreen() {
   const stoppable = ["preparing", "base_copy", "catch_up", "in_sync", "degraded"].includes(x.state);
   const resumable = ["stopped", "failed"].includes(x.state);
   const restartable = view.data!.migration.flags.started && !view.data!.migration.flags.verdict && !["draining", "drained", "verified"].includes(x.state);
+  const mf = view.data!.migration.flags;
+  const excludable = mf.started && x.include && !mf.cleaned_up && !mf.cleanup_running && mf.verdict !== "GO" && !(mf.cutover && !mf.cutover.ended_at);
   return (
     <div className="stack" style={{ gap: 24 }}>
       <div className="row">
@@ -59,6 +62,7 @@ export function DatabaseScreen() {
           {stoppable && <button disabled={!!busy} onClick={() => run("stop", () => api.post(`/api/v1/migrations/${id}/databases/${encodeURIComponent(x.source_name)}/stop`), "Database stopped; its slot is kept").then(d.refresh)}>{busy === "stop" && <span className="spin" />}Stop</button>}
           {resumable && <button className="primary" disabled={!!busy} onClick={() => run("resume", () => api.post(`/api/v1/migrations/${id}/databases/${encodeURIComponent(x.source_name)}/resume`), "Resuming").then(d.refresh)}>Resume</button>}
           {restartable && <button className="danger" onClick={() => setRestart(true)}>Restart from zero</button>}
+          {excludable && <button className="danger" onClick={() => setExclude(true)}>Exclude from this migration</button>}
         </>}
       </div>
       <StatusSummary s={dbSummary(view.data!, x, live, mx.data, now)} />
@@ -157,7 +161,13 @@ export function DatabaseScreen() {
       {restart && (
         <ConfirmDialog title={`Restart ${x.source_name} from zero`} danger typeToConfirm={x.source_name} confirmLabel="Restart from zero" onClose={() => setRestart(false)}
           onConfirm={async (t) => { await api.post(`/api/v1/migrations/${id}/databases/${encodeURIComponent(x.source_name)}/restart`, { confirm: t }); d.refresh(); }}>
-          <p>This stops the engine, drops the replication slot, origin and publication, <strong>drops and recreates the target database <span className="mono">{x.target_name}</span></strong>, and copies everything again. Other databases are not affected.</p>
+          <p>This stops the engine, drops the replication slot, origin and publication, <strong>resets the target database <span className="mono">{x.target_name}</span></strong> (drops what came from the source; the database itself is kept when it holds grants of its own), and copies everything again. Other databases are not affected.</p>
+        </ConfirmDialog>
+      )}
+      {exclude && (
+        <ConfirmDialog title={`Exclude ${x.source_name} from this migration`} danger typeToConfirm={x.source_name} confirmLabel="Exclude" onClose={() => setExclude(false)}
+          onConfirm={async (t) => { await api.post(`/api/v1/migrations/${id}/databases/${encodeURIComponent(x.source_name)}/exclude`, { confirm: t }); d.refresh(); view.refresh(); }}>
+          <p>This stops the engine of <span className="mono">{x.source_name}</span> and drops its replication slot, publication and origin. <strong>The target database <span className="mono">{x.target_name}</span> is left as it is</strong>, with whatever was copied so far. The cutover, verification, alerts and the report then go on with the other databases. It cannot be undone in this run: migrate it later with Run again or a new migration.</p>
         </ConfirmDialog>
       )}
     </div>

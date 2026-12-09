@@ -3,6 +3,8 @@ package orch
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/pagombin/upwell/internal/audit"
@@ -104,33 +106,56 @@ func (o *Orchestrator) Rerun(ctx context.Context, a audit.Actor, id, key string,
 		}
 		op.StepEnd("freeze", "done", "")
 
-		for _, d := range inc {
-			step := "db:" + d.SourceName
-			op.StepStart(step, "")
+		// D143 (R6.1): one database whose reset fails does not stop the others;
+		// each step reports its own outcome.
+		resetOne := func(d Database) ([]string, error) {
 			spec, err := o.dbSpec(bg, m, d)
 			if err != nil {
-				fail(step, fmt.Errorf("%w (clean up removed the stored passwords: enter them again in the migration's connections, or create a new migration)", err))
-				return
+				return nil, fmt.Errorf("%w (clean up removed the stored passwords: enter them again in the migration's connections, or create a new migration)", err)
 			}
 			did, err := o.eng.Cleanup(bg, spec, engine.CleanupOptions{DropHeartbeat: true, RemoveWorkDir: true})
 			if err != nil {
-				fail(step, err)
-				return
+				return did, err
 			}
+			if err := o.clearRunState(bg, m, d); err != nil {
+				return did, err
+			}
+			did = append(did, "removed the run directory")
 			if !opts.KeepTarget {
 				if err := resetTargetDB(bg, spec, d.Selection); err != nil {
-					fail(step, err)
-					return
+					return did, err
 				}
 				did = append(did, "reset target database "+d.TargetName)
+			}
+			return did, nil
+		}
+		var failed []string
+		for _, d := range inc {
+			step := "db:" + d.SourceName
+			op.StepStart(step, "")
+			did, err := resetOne(d)
+			if err != nil {
+				op.StepEnd(step, "failed", err.Error())
+				failed = append(failed, d.SourceName+": "+err.Error())
+				o.setDB(bg, d.ID, map[string]any{"state": DStopped, "next_retry_at": nil, "last_error": "Run again could not reset this database: " + trimErr(err)})
+				continue
 			}
 			o.setDB(bg, d.ID, map[string]any{"state": DPending, "base_copy_done": 0, "last_error": nil, "error_class": nil, "next_retry_at": nil, "retry_count": 0,
 				"hb_before_lsn": nil, "hb_token": nil, "endpos": nil, "origin_lsn": nil, "verdict": nil, "in_sync_since": nil, "replay_lsn": nil, "write_lsn": nil,
 				"drained": 0, "auto_restarts": 0, "writes_baseline": nil, "backlog_bytes": nil})
 			op.StepEnd(step, "done", strings.Join(did, "; "))
 		}
+		if len(failed) > 0 {
+			// Not a definition yet: the migration stays started, paused so the
+			// databases that were reset do not launch; Run again retries.
+			o.updateFlags(bg, m.ID, func(f *Flags) { f.CleanupRunning = false; f.Paused = true })
+			o.refreshState(bg, m.ID)
+			op.Finish(fmt.Errorf("running again could not reset %d of %d database(s): %s. The others were reset; the migration is paused. Fix the cause, then run it again", len(failed), len(inc), strings.Join(failed, "; ")), nil)
+			return
+		}
 
 		op.StepStart("reset", "")
+		os.RemoveAll(filepath.Join(o.cfg.RunsDir(), m.ShortID+"-roles")) // D141
 		o.updateFlags(bg, m.ID, func(f *Flags) {
 			*f = Flags{RolesCopied: f.RolesCopied}
 		})

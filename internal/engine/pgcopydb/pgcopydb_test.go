@@ -265,3 +265,24 @@ func TestResumeKeepsSelection(t *testing.T) {
 		t.Errorf("resume without items dropped the skip file: %v", rp.Env)
 	}
 }
+
+// TestCopyProcessGone (D140): only a streaming process without the copy
+// process beside it counts; before the follow process starts (the engine is
+// still preparing) and while the copy runs, nothing is reported.
+func TestCopyProcessGone(t *testing.T) {
+	e := &Engine{}
+	for _, c := range []struct {
+		titles []string
+		want   bool
+	}{
+		{[]string{"/usr/local/bin/pgcopydb clone --follow --dir /x"}, false},
+		{[]string{"/usr/local/bin/pgcopydb clone --follow", "pgcopydb: clone", "pgcopydb: follow", "pgcopydb: follow receive", "pgcopydb: copy worker"}, false},
+		{[]string{"/usr/local/bin/pgcopydb clone --follow", "pgcopydb: follow", "pgcopydb: follow receive", "pgcopydb: copy worker"}, true},
+		{[]string{"pgcopydb: follow receive"}, true},
+		{nil, false},
+	} {
+		if got := e.CopyProcessGone(c.titles); got != c.want {
+			t.Errorf("CopyProcessGone(%q) = %v, want %v", c.titles, got, c.want)
+		}
+	}
+}
