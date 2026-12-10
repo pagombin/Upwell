@@ -16,7 +16,7 @@ import (
 func TestVerifyDeletedRowBlocksCutover(t *testing.T) {
 	db := uniq("it_gate")
 	e := newEnv(t, "", orch.TestHooks{BeforeVerify: func(ctx context.Context, d orch.Database) {
-		exec1(t, dstConn, db, `DELETE FROM orders WHERE id = 123457`)
+		exec1(t, dstConn, db, `SET session_replication_role = replica; DELETE FROM orders WHERE id = 123457`)
 	}})
 	seedDB(t, db, 600000)
 	id := e.defineMigration("Gate", []string{db}, map[string]any{

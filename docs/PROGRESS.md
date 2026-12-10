@@ -23,6 +23,7 @@ Work from the customer bundles of 9 December and the recommendations written aft
 | Failure 11 / R4.2: conflict check flagged pg_buffercache, pg_stat_statements and pg_stat_statements_info | fixed (D131) | extension members (`pg_depend` type `e`) left out on both sides; an extension installed on the target is reported as satisfied; `TestPreflightIgnoresExtensionMembers` |
 | Failure 7 / R1.3: apply-rate warning compared commits (read-only ones included) with the apply rate | fixed (D132) | rows changed a second from `pg_stat_user_tables` deltas, WAL bytes a second and commits shown; `TestPreflightWriteRateFromRowChanges`; the runner-to-target benchmark and the 1.5x block are not done |
 | Failures 2 and 3 / R3.1: generic advice for unreadable tables and CREATE on the database | fixed (D133) | `fix_sql` grant scripts grouped by owner (`-- run as <owner>`), schema USAGE, GRANT CREATE ON DATABASE for the database owner; says when the user cannot grant pg_read_all_data or BYPASSRLS and offers the admin credential; `TestPreflightPrivilegeScripts`, `TestReadPrivsAdviceAbility`; provider detection not done |
+| R8.2: one row deleted on the target after the drain must block the cutover | verified, no change needed | `TestVerifyDeletedRowBlocksCutover`: 600 000 orders, one deleted on the target before verification; NO-GO, full_compare names `public.orders [122990, 220811): source 97821 rows, target 97820` (73 s, PG16) |
 
 ## Data safety after the base copy (Part 1 to 4 request, 2026-10-14), branch `claude/new-session-agkd2d`
 
