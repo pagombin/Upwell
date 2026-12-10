@@ -212,11 +212,12 @@ function MigrationActions({ v, refresh }: { v: MigrationView; refresh: () => voi
   const { run, busy } = useAction();
   const ops = useOps();
   const nav = useNavigate();
-  const [dlg, setDlg] = useState<"abort" | "cleanup" | "delete" | "pause" | "bundle" | "conn" | "start" | "rerun" | null>(null);
+  const [dlg, setDlg] = useState<"abort" | "cleanup" | "delete" | "pause" | "bundle" | "conn" | "start" | "rerun" | "switched" | null>(null);
   const m = v.migration, f = m.flags;
   if (!can("operator")) return null;
   if (m.fixture) return <div className="actions"><span className="small muted">Demonstration data: actions are turned off</span></div>;
   const inCutover = !!f.cutover && !f.cutover.ended_at;
+  const engineRuns = v.databases.some((d) => d.include && ["preparing", "base_copy", "catch_up", "in_sync", "draining", "degraded"].includes(d.state));
   const mid = m.id;
   return (
     <div className="actions">
@@ -224,12 +225,20 @@ function MigrationActions({ v, refresh }: { v: MigrationView; refresh: () => voi
       {!f.started && !f.cleaned_up && <Link className="btn" to={`/migrations/${m.short_id}/setup`}>{f.preflight_ok ? "Review setup" : "Continue setup"}</Link>}
       {dlg === "start" && <StartDialog v={v} onClose={() => setDlg(null)} onDone={refresh} />}
       {f.started && !f.paused && !f.aborted && !f.verdict && !inCutover && <button onClick={() => setDlg("pause")}>Pause</button>}
-      {f.started && f.paused && !f.aborted && <button className="primary" disabled={!!busy} onClick={() => run("resume", () => api.post(`/api/v1/migrations/${mid}/resume`), "Resuming every database").then(refresh)}>Resume</button>}
+      {f.started && f.paused && !f.aborted && !f.apps_switched && <button className="primary" disabled={!!busy} onClick={() => run("resume", () => api.post(`/api/v1/migrations/${mid}/resume`), "Resuming every database").then(refresh)}>Resume</button>}
       {f.started && !f.aborted && !f.verdict && !inCutover && <button className="danger" onClick={() => setDlg("abort")}>Abort</button>}
-      {(f.aborted || f.verdict || !f.started) && !f.cleaned_up && !f.cleanup_running && <button onClick={() => setDlg("cleanup")}>Clean up</button>}
+      {(f.aborted || f.verdict || !f.started || f.apps_switched) && !f.cleaned_up && !f.cleanup_running && <button onClick={() => setDlg("cleanup")}>Clean up</button>}
+      {f.started && !f.apps_switched && !inCutover && !engineRuns && <button onClick={() => setDlg("switched")}>Mark applications switched</button>}
       {f.cleaned_up && <button className="danger" onClick={() => setDlg("delete")}>Delete</button>}
       {f.started && !f.aborted && !f.cleaned_up && !f.verdict && <button className="ghost" onClick={() => setDlg("conn")}>Connections</button>}
-      {f.started && !inCutover && !f.apps_switched && !f.cleanup_running && <button onClick={() => setDlg("rerun")}>Run again</button>}
+      {f.started && !inCutover && !f.apps_switched && !f.cleaned_up && !f.cleanup_running && <button onClick={() => setDlg("rerun")}>Run again</button>}
+      {dlg === "switched" && (
+        <ConfirmDialog title="Mark applications switched to the target" danger typeToConfirm={m.name} confirmLabel="Mark switched" onClose={() => setDlg(null)}
+          onConfirm={async (t) => { await api.post(`/api/v1/migrations/${mid}/switched`, { confirm: t }); refresh(); }}>
+          <p>Records that applications now use the target{f.verdict && f.verdict !== "GO" ? `, although the verdict is ${f.verdict}: do this only once you have checked the data another way` : ""}.</p>
+          <p>From then on Upwell never writes to the target databases again: Resume, Restart from zero, Run again, the cutover and automatic resumes are refused. Clean up stays available and removes only Upwell's own objects (slots, publications, origins and the <span className="mono">upwell</span> heartbeat schema).</p>
+        </ConfirmDialog>
+      )}
       {dlg === "rerun" && (
         <RerunDialog v={v} onClose={() => setDlg(null)} onStarted={(op) => { ops.open(op, "Run again"); refresh(); }} />
       )}

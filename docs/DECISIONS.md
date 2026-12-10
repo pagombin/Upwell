@@ -956,3 +956,20 @@ Anco (mvj4bs, 2026-12-10): Run again stopped at "Reset defaultdb" with `cannot d
 A reset now drops a target database as a whole only when it is not one of the platform's databases (`defaultdb`, `postgres`, `template0`, `template1`, `_dodb`) and not the database the target connection opens. Otherwise the reset drops the source's relations and the upwell schema, as D142 does, and the next launch's restore recreates the rest. The check sits in front of the `DROP DATABASE` as well, so that statement can never run on such a database.
 
 Test: `TestResetNeverDropsPlatformDatabases` (unit; failed before for the connection's own database). `TestRerunInPlace` covers the object-by-object reset.
+
+## D153. Once applications use the target, Upwell never writes to it again
+
+Anco (mvj4bs, 2026-12-10): the customer went live on the target after bluebarrydb's verdict was NO-GO ("Indexes, constraints and other objects match"), a check the operator settled by querying both sides. The migration page still offered Resume, Restart from zero and Run again. Each would have written to or reset the live target databases:
+- "Mark applications switched", the only guard against these, needed a GO verdict.
+- Run again was not refused after Clean up. After Clean up it failed only because the stored passwords were gone, which protected the target by accident.
+
+Now:
+- **Applications can be marked switched** once the migration has started and no engine runs (`engines_running` otherwise: pause first), whatever the verdict. The button is on the migration page and in the cutover's "After GO" list. With a verdict other than GO, the confirmation says to do this only after checking the data another way.
+- **After that, everything that writes to the target is refused** with `apps_switched`, in the API as well as hidden in the UI: Resume (the migration's and a database's), Restart from zero, Run again and the cutover. The supervisor skips the migration, so no automatic resume runs. It no longer holds the run lock either.
+- **Clean up is allowed** once applications are switched, even without a verdict. As before, it removes only Upwell's own objects:
+  - on the source: the slots, publications, the `upwell` heartbeat schema and the `pgcopydb` schema;
+  - on the target: the replication origins, and the `upwell` schema with its heartbeat table;
+  - on the droplet: the work directories and the stored passwords.
+- **Run again is refused** for a cleaned-up migration (`cleaned`): create a new migration instead.
+
+Test: `TestSwitchedMigrationNeverTouchesTarget`. It failed before (`not_go`). The test marks a paused migration switched without a verdict, writes a row on the target as the customer would, checks that the four actions are refused, cleans up, checks that the target's rows are unchanged, and checks that Run again is refused after Clean up.

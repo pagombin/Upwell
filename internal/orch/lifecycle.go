@@ -1250,6 +1250,9 @@ func (o *Orchestrator) ResumeDatabase(ctx context.Context, a audit.Actor, id, db
 	if err != nil {
 		return d, err
 	}
+	if m.Flags.AppsSwitched {
+		return d, uerr("apps_switched", appsSwitchedMsg, "")
+	}
 	if m.Flags.Aborted || m.Flags.CleanedUp || m.Flags.CleanupRunning {
 		return d, uerr("aborted", "The migration is aborted or being cleaned up.", "")
 	}
@@ -1361,6 +1364,9 @@ func (o *Orchestrator) RestartDatabase(ctx context.Context, a audit.Actor, id, d
 	d, err := o.GetDatabase(ctx, m.ID, db)
 	if err != nil {
 		return d, err
+	}
+	if m.Flags.AppsSwitched {
+		return d, uerr("apps_switched", appsSwitchedMsg, "")
 	}
 	if confirm != d.SourceName {
 		return d, uerr("confirm", "Type the database name to confirm restarting it from zero.", "")
@@ -1566,6 +1572,9 @@ func (o *Orchestrator) Resume(ctx context.Context, a audit.Actor, id string) (Mi
 	if err != nil {
 		return m, err
 	}
+	if m.Flags.AppsSwitched {
+		return m, uerr("apps_switched", appsSwitchedMsg, "")
+	}
 	if !m.Flags.Started || m.Flags.Aborted || m.Flags.CleanedUp {
 		return m, uerr("not_running", "The migration is not running.", "")
 	}
@@ -1652,17 +1661,29 @@ func (o *Orchestrator) Abort(ctx context.Context, a audit.Actor, id, confirm str
 }
 
 // MarkSwitched records that applications now use the target. Rollback is no
-// longer offered after this.
+// longer offered after this, and nothing writes to the target again: Resume,
+// Restart from zero, Run again and automatic resumes are refused (D153). It
+// does not need a GO verdict (an operator may settle a NO-GO's failed check
+// by hand), only a started migration with no engine running.
 func (o *Orchestrator) MarkSwitched(ctx context.Context, a audit.Actor, id, confirm string) (Migration, error) {
 	m, err := o.GetMigration(ctx, id)
 	if err != nil {
 		return m, err
 	}
-	if m.Flags.Verdict != "GO" || m.Flags.Aborted {
-		return m, uerr("not_go", "Applications can be marked switched only after a GO verdict.", "")
-	}
 	if confirm != m.Name {
 		return m, uerr("confirm", "Type the migration name to confirm.", "")
+	}
+	if !m.Flags.Started {
+		return m, uerr("not_started", "This migration has not started.", "")
+	}
+	if m.Flags.Cutover != nil && m.Flags.Cutover.EndedAt == 0 {
+		return m, uerr("cutover_running", "A cutover is in progress.", "Wait for its verdict, or abort it first.")
+	}
+	dbs, _ := o.ListDatabases(ctx, m.ID)
+	for _, d := range included(dbs) {
+		if activeDB[d.State] {
+			return m, uerr("engines_running", d.SourceName+" is still streaming into the target.", "Pause the migration first, or finish the cutover.")
+		}
 	}
 	o.updateFlags(ctx, m.ID, func(f *Flags) { f.AppsSwitched = true })
 	o.audit.Append(ctx, a, "migration.apps_switched", m.ID, nil, map[string]any{"apps_switched": true})
@@ -1686,7 +1707,7 @@ func (o *Orchestrator) Cleanup(ctx context.Context, a audit.Actor, id, key, conf
 	if m.Flags.CleanupRunning {
 		return nil, uerr("cleanup_running", "Clean up is already running.", "Watch its progress on the migration's overview.")
 	}
-	ok := m.Flags.Aborted || m.Flags.Verdict != "" || !m.Flags.Started
+	ok := m.Flags.Aborted || m.Flags.Verdict != "" || !m.Flags.Started || m.Flags.AppsSwitched
 	if !ok {
 		return nil, uerr("running", "Clean up is available after the verdict or after aborting.", "Abort the migration first, or finish the cutover.")
 	}
@@ -1837,3 +1858,7 @@ func mayDropTargetDatabase(target, maint string) bool {
 	}
 	return target != maint
 }
+
+// appsSwitchedMsg refuses anything that would write to a target that
+// applications use (D153).
+const appsSwitchedMsg = "Applications were marked as switched to the target, so its databases are live; Upwell will not write to them again."

@@ -48,8 +48,10 @@ export function DatabaseScreen() {
   const x = d.data.database, live = d.data.live || {};
   const short = view.data!.migration.short_id;
   const stoppable = ["preparing", "base_copy", "catch_up", "in_sync", "degraded"].includes(x.state);
-  const resumable = ["stopped", "failed"].includes(x.state);
-  const restartable = view.data!.migration.flags.started && !view.data!.migration.flags.verdict && !["draining", "drained", "verified"].includes(x.state);
+  // D153: nothing writes to a target that applications use.
+  const onTarget = !!view.data!.migration.flags.apps_switched;
+  const resumable = !onTarget && ["stopped", "failed"].includes(x.state);
+  const restartable = !onTarget && view.data!.migration.flags.started && !view.data!.migration.flags.verdict && !["draining", "drained", "verified"].includes(x.state);
   const mf = view.data!.migration.flags;
   const excludable = mf.started && x.include && !mf.cleaned_up && !mf.cleanup_running && mf.verdict !== "GO" && !(mf.cutover && !mf.cutover.ended_at);
   return (

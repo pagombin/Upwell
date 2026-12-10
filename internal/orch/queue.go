@@ -27,7 +27,7 @@ var runLockMu sync.Mutex
 func holdsRunLock(m Migration) bool {
 	f := m.Flags
 	running := f.Started || (f.Cutover != nil && f.Cutover.EndedAt == 0) // an offline run before its copy
-	return !m.Fixture && running && !f.Aborted && !f.CleanedUp && f.Verdict != "GO"
+	return !m.Fixture && running && !f.Aborted && !f.CleanedUp && !f.AppsSwitched && f.Verdict != "GO"
 }
 
 func (o *Orchestrator) lockFile() string { return filepath.Join(o.cfg.DataDir, "run.lock") }

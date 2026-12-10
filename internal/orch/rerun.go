@@ -47,6 +47,8 @@ func (o *Orchestrator) Rerun(ctx context.Context, a audit.Actor, id, key string,
 		return nil, uerr("fixture", "Demonstration data cannot run.", "")
 	case !m.Flags.Started:
 		return nil, uerr("not_started", "This migration has not started; start it instead.", "")
+	case m.Flags.CleanedUp:
+		return nil, uerr("cleaned", "This migration was cleaned up: its stored passwords are gone, and its target databases may be live.", "Create a new migration to migrate again.")
 	case m.Flags.AppsSwitched:
 		return nil, uerr("apps_switched", "Applications were marked as switched to the target, so its databases are live; Upwell will not reset them.", "Create a new migration to migrate again.")
 	case m.Flags.Cutover != nil && m.Flags.Cutover.EndedAt == 0:

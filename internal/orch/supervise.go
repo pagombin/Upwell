@@ -71,7 +71,9 @@ func (o *Orchestrator) Tick(ctx context.Context) {
 			if !m.Fixture && !m.Flags.CleanupRunning {
 				o.freezeJanitor(tctx, m)
 			}
-			if m.Fixture || !m.Flags.Started || m.Flags.CleanedUp || m.Flags.CleanupRunning {
+			// D153: a migration whose applications use the target is never
+			// resumed or restarted automatically.
+			if m.Fixture || !m.Flags.Started || m.Flags.CleanedUp || m.Flags.CleanupRunning || m.Flags.AppsSwitched {
 				continue
 			}
 			t0 := time.Now()

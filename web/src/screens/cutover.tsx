@@ -184,7 +184,7 @@ export function CutoverTab() {
         <Card title="After GO">
           <ol className="stack" style={{ margin: 0, paddingLeft: 18, gap: 8 }}>
             <li>Point every application at the target cluster and start writers there.</li>
-            <li>Mark applications as switched {m.flags.apps_switched ? <Pill kind="ok" text="Done" /> : m.flags.verdict === "GO" && can("operator") && !m.fixture ? <button style={{ marginLeft: 8 }} onClick={() => setSwitched(true)}>Mark switched</button> : null}</li>
+            <li>Mark applications as switched {m.flags.apps_switched ? <Pill kind="ok" text="Done" /> : m.flags.verdict && can("operator") && !m.fixture ? <button style={{ marginLeft: 8 }} onClick={() => setSwitched(true)}>Mark switched</button> : null}</li>
             <li>Read and keep the <Link to="../report">report</Link>.</li>
             <li>Clean up: removes slots, origins and the heartbeat schema.</li>
           </ol>
