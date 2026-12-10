@@ -785,11 +785,34 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	}
 
 	p := r.probe(ctx, "read_privs", "", d.Source)
+	// A table is unreadable without SELECT on it or USAGE on its schema.
+	const userRels = `c.relkind IN ('r','p','S') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'`
 	noRead, noReadN := p.sample(sc, `SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-		WHERE c.relkind IN ('r','p','S') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'
-		AND NOT has_table_privilege(c.oid,'SELECT')`, 50)
+		WHERE `+userRels+` AND NOT (has_table_privilege(c.oid,'SELECT') AND has_schema_privilege(n.oid,'USAGE'))`, 50)
 	if noReadN > 0 {
-		p.emit(check.Blocker, true, fmt.Sprintf("%s cannot read %d table(s) or sequence(s), for example %s.", e.Source.User, noReadN, noRead[0]), "Grant SELECT on them to the admin user, or migrate as their owner.", map[string]any{"unreadable": noRead, "count": noReadN})
+		// The exact grants, each under the role that can run it (D133). The
+		// public schema of PostgreSQL 15 and later is owned by
+		// pg_database_owner, which means the database's owner.
+		var raw []byte
+		var u, qdb string
+		var can grantAbility
+		p.row(sc, `SELECT quote_ident(current_user), quote_ident(current_database()), r.rolsuper, to_regrole('pg_read_all_data') IS NOT NULL,
+			r.rolsuper OR COALESCE(pg_has_role(to_regrole('pg_read_all_data'), 'MEMBER WITH ADMIN OPTION'), false)
+			FROM pg_roles r WHERE r.rolname = current_user`).Scan(&u, &qdb, &can.Super, &can.ReadAllData, &can.CanGrantRead)
+		p.row(sc, `SELECT coalesce(json_agg(x), '[]') FROM (
+			SELECT * FROM (SELECT quote_ident(pg_get_userbyid(c.relowner)) AS owner, format('%I.%I', n.nspname, c.relname) AS object, CASE c.relkind WHEN 'S' THEN 'sequence' ELSE 'table' END AS kind
+				FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE `+userRels+` AND NOT has_table_privilege(c.oid,'SELECT') ORDER BY 1, 2 LIMIT `+strconv.Itoa(readGrantLimit)+`) t
+			UNION ALL
+			SELECT DISTINCT quote_ident(pg_get_userbyid(CASE WHEN n.nspowner = (SELECT oid FROM pg_roles WHERE rolname = 'pg_database_owner')
+					THEN (SELECT datdba FROM pg_database WHERE datname = current_database()) ELSE n.nspowner END)), quote_ident(n.nspname), 'schema'
+				FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE `+userRels+` AND NOT has_schema_privilege(n.oid,'USAGE')) x`).Scan(&raw)
+		var grants []readGrant
+		if p.err == nil {
+			p.fail(json.Unmarshal(raw, &grants))
+		}
+		fix, sql := readPrivsAdvice(e.Source.User, u, qdb, grants, can)
+		p.emit(check.Blocker, true, fmt.Sprintf("%s cannot read %d table(s) or sequence(s), for example %s.", e.Source.User, noReadN, noRead[0]), fix,
+			map[string]any{"unreadable": noRead, "count": noReadN, "ability": can, "fix_sql": sql})
 	} else {
 		p.ok("Every table and sequence is readable.", map[string]any{"unreadable": []string{}, "count": 0})
 	}
@@ -851,7 +874,7 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 		AND (c.relforcerowsecurity OR NOT pg_has_role(c.relowner, 'USAGE'))`, 100)
 	if rlsN > 0 {
 		p.emit(check.Blocker, true, fmt.Sprintf("%d table(s) have row-level security that applies to %s (for example %s): the copy would contain only the rows its policies allow, and verification cannot read them all.", rlsN, e.Source.User, rls[0]),
-			"Disable or relax the policies for the migration (ALTER TABLE ... NO FORCE ROW LEVEL SECURITY when the admin user owns the table), or migrate with a user that bypasses row-level security.", map[string]any{"tables": rls})
+			"Disable or relax the policies for the migration (ALTER TABLE ... NO FORCE ROW LEVEL SECURITY when the admin user owns the table), or migrate with a user that bypasses row-level security. Only a superuser can give a role BYPASSRLS (ALTER ROLE ... BYPASSRLS): a non-superuser admin such as DigitalOcean's doadmin cannot; otherwise "+adminCredentialChoice(e.Source.User), map[string]any{"tables": rls})
 	} else {
 		p.ok("No row-level security hides rows from the migration.", map[string]any{})
 	}
@@ -1138,7 +1161,9 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 
 	p = r.probe(ctx, "heartbeat_possible", "", d.Source)
 	var canCreate, hbExists bool
-	p.row(sc, `SELECT has_database_privilege(current_database(),'CREATE')`).Scan(&canCreate)
+	var qUser, qDB, dbOwner string
+	p.row(sc, `SELECT has_database_privilege(current_database(),'CREATE'), quote_ident(current_user), quote_ident(current_database()),
+		quote_ident(pg_get_userbyid((SELECT datdba FROM pg_database WHERE datname = current_database())))`).Scan(&canCreate, &qUser, &qDB, &dbOwner)
 	p.row(sc, `SELECT to_regclass('upwell.heartbeat') IS NOT NULL`).Scan(&hbExists)
 	hbOn := e.Settings.Bool("heartbeat")
 	ev = map[string]any{"heartbeat": hbOn, "can_create": canCreate, "exists": hbExists}
@@ -1148,7 +1173,9 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	case canCreate || hbExists:
 		p.ok("Upwell can create its heartbeat table (schema upwell) on the source.", ev)
 	default:
-		p.emit(check.Blocker, true, e.Source.User+" cannot create the upwell schema for the heartbeat table, and GO requires the final heartbeat.", "Grant CREATE on the database to the admin user, or turn the heartbeat off in Options (recorded as an accepted risk).", ev)
+		fix, sql := createDatabaseAdvice(e.Source.User, qUser, qDB, dbOwner)
+		ev["fix_sql"], ev["database_owner"] = sql, dbOwner
+		p.emit(check.Blocker, true, e.Source.User+" cannot create the upwell schema for the heartbeat table (it has no CREATE on the database, which only the owner, "+dbOwner+", or a superuser can grant), and GO requires the final heartbeat.", fix, ev)
 	}
 
 	p = r.probe(ctx, "write_freeze_available", "", d.Source)

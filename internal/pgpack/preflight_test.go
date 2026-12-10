@@ -1,6 +1,26 @@
 package pgpack
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+// D133: a user holding ADMIN OPTION on pg_read_all_data is told it can grant
+// it itself; one that cannot is told so, with the admin credential offered.
+func TestReadPrivsAdviceAbility(t *testing.T) {
+	grants := []readGrant{{Owner: "app", Object: "public.t", Kind: "table"}, {Owner: "app", Object: "s", Kind: "schema"}, {Owner: "app", Object: "public.t_id_seq", Kind: "sequence"}}
+	fix, sql := readPrivsAdvice("mig", "mig", "db", grants, grantAbility{ReadAllData: true, CanGrantRead: true})
+	if want := "-- run as app\nGRANT USAGE ON SCHEMA s TO mig;\nGRANT SELECT ON public.t TO mig;\nGRANT SELECT ON SEQUENCE public.t_id_seq TO mig;\n"; !strings.Contains(sql, want) {
+		t.Errorf("script:\n%s\nwant the block:\n%s", sql, want)
+	}
+	if !strings.Contains(fix, "mig holds ADMIN OPTION on it and can run GRANT pg_read_all_data TO mig itself") || strings.Contains(fix, "cannot grant pg_read_all_data") {
+		t.Errorf("with ADMIN OPTION: %s", fix)
+	}
+	fix, _ = readPrivsAdvice("mig", "mig", "db", grants, grantAbility{ReadAllData: true})
+	if !strings.Contains(fix, "mig cannot grant pg_read_all_data") || !strings.Contains(fix, "admin credential") {
+		t.Errorf("without ADMIN OPTION: %s", fix)
+	}
+}
 
 func TestEngineMajorMinor(t *testing.T) {
 	for _, c := range []struct {

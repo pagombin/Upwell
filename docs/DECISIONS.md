@@ -760,3 +760,18 @@ Preflight now reads each migrated database's `pg_stat_user_tables` (`n_tup_ins +
 Not done here: R1.3's benchmark of the apply from the runner to the target, and blocking (accept-risk) below 1.5 times the peak write rate. The existing "Measure apply rate" calibration is the benchmark for now.
 
 Test: `TestPreflightWriteRateFromRowChanges`: one database running about 390 read-only transactions a second, one writing about 36 rows a second in 18 transactions. Before: both warned on their commit rate. After: the read-only database passes (0 rows a second) and the busy one warns on its 36 rows a second.
+
+## D133. Exact grant scripts for unreadable tables and the heartbeat (Anco failures 2 and 3, R3.1)
+On Anco the migration user could not read 245, 21, 8 and 5 tables, and could not create the heartbeat schema. The advice was "Grant SELECT on them to the admin user, or migrate as their owner" and "Grant CREATE on the database to the admin user". The admin user was doadmin, which is not a superuser: it cannot grant pg_read_all_data, so the user created through the API stayed without grants, and the customer's doadmin credential was used in the end.
+
+`read_privs` now puts a grant script in its evidence (`fix_sql`, shown as Fix SQL with a copy button, as for replica identity). It is grouped by the role that can run each part: one `-- run as <owner>` block per table owner, holding `GRANT USAGE ON SCHEMA` for the schemas that owner owns and the user cannot use, then `GRANT SELECT ON` each table (`ON SEQUENCE` for sequences). The public schema of PostgreSQL 15 and later belongs to pg_database_owner, so its block is the database owner's. Up to 1,000 objects are listed. A commented alternative, `GRANT pg_read_all_data TO <user>`, follows when the role exists. A table in a schema the user has no USAGE on now counts as unreadable too: it has SELECT but the copy cannot reach it.
+
+The remediation reads whether the connected user is a superuser or holds ADMIN OPTION on pg_read_all_data. If it does, it says the user can grant pg_read_all_data to itself. If not, it says so plainly: the user cannot grant pg_read_all_data or grant on tables it does not own, so it cannot fix this alone. The owners run the script, or the operator chooses to migrate with the cluster's admin credential (doadmin on DigitalOcean) instead, by changing the source connection's user, which the audit log records. When the connected user is already doadmin, it says that credential is not enough and names the objects' owner or a superuser from the platform.
+
+`heartbeat_possible` gives the database owner's `GRANT CREATE ON DATABASE <db> TO <user>` under `-- run as <owner>`, says only the owner or a superuser can grant it, and offers the same choice, or turning the heartbeat off. `row_security` now says that only a superuser can give a role BYPASSRLS, which a non-superuser admin cannot, and offers the same choice.
+
+Not done here: R3.1's provider detection and per-provider role plan. The advice names DigitalOcean's doadmin, the only provider seen so far.
+
+Tests:
+- `TestPreflightPrivilegeScripts`: a database owned by one role, a schema and two tables it owns, a table owned by a second role, and a table owned by doadmin. As doadmin, and as a login user like the one created through the API. Before: generic advice, no script. After: one block per owner with the schema USAGE under its owner, the database owner's GRANT CREATE, and the statement that the user cannot grant pg_read_all_data, with the admin credential offered.
+- `TestReadPrivsAdviceAbility` (unit): with and without ADMIN OPTION on pg_read_all_data; sequences get `ON SEQUENCE`.

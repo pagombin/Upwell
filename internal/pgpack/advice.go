@@ -4,6 +4,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -128,4 +129,102 @@ func ApplyPrivilegeRemediation(user string, verNum int) string {
 	return s + "Run the function grants in each target database and in template1. Databases Upwell creates from template0 (when the source's encoding or locale differs from template1's) do not inherit them, so the launch will stop and ask for the grants in that database. " +
 		"Security trade-off: SET on session_replication_role lets " + user + " disable ordinary triggers and foreign-key enforcement in its own sessions (foreign keys are enforced by triggers), and the origin functions let it create, advance and drop any replication origin, including the pg_<oid> origins native logical-replication subscriptions use. " +
 		"Take them back after cutover with the revoke script from the evidence (the report's post-cutover checklist lists it)."
+}
+
+// readGrant is one object in the read_privs grant script (D133): a table or
+// sequence the user cannot read, or a schema it has no USAGE on. Owner and
+// Object are quoted identifiers.
+type readGrant struct {
+	Owner  string `json:"owner"`
+	Object string `json:"object"`
+	Kind   string `json:"kind"` // table, sequence or schema
+}
+
+// readGrantLimit is how many tables and sequences the script lists.
+const readGrantLimit = 1000
+
+// grantAbility is what the connected user may grant itself (D133).
+type grantAbility struct {
+	Super        bool `json:"superuser"`
+	ReadAllData  bool `json:"pg_read_all_data_exists"`
+	CanGrantRead bool `json:"can_grant_pg_read_all_data"`
+}
+
+// readPrivsAdvice builds the read_privs remediation (D133, Anco failure 2):
+// the advice was "Grant SELECT on them to the admin user", which nobody
+// could run as written. The script is grouped by the role that can run each
+// part (a table's owner, a schema's owner), and the remediation says plainly
+// when user cannot grant itself pg_read_all_data, with the cluster's admin
+// credential as an explicit alternative. u and qdb are the user and the
+// database quoted as identifiers (by quote_ident, so only where needed).
+func readPrivsAdvice(user, u, qdb string, grants []readGrant, can grantAbility) (fix, sql string) {
+	byOwner := map[string][]readGrant{}
+	var owners []string
+	for _, g := range grants {
+		if _, ok := byOwner[g.Owner]; !ok {
+			owners = append(owners, g.Owner)
+		}
+		byOwner[g.Owner] = append(byOwner[g.Owner], g)
+	}
+	sort.Strings(owners)
+	var b strings.Builder
+	fmt.Fprintf(&b, "-- Grants for %s in database %s. Run each block as the role named in\n-- its header (the objects' owner) or as a superuser, then run preflight again.\n", u, qdb)
+	for _, o := range owners {
+		gs := byOwner[o]
+		sort.SliceStable(gs, func(i, j int) bool { return (gs[i].Kind == "schema") && gs[j].Kind != "schema" })
+		fmt.Fprintf(&b, "-- run as %s\n", o)
+		for _, g := range gs {
+			switch g.Kind {
+			case "schema":
+				fmt.Fprintf(&b, "GRANT USAGE ON SCHEMA %s TO %s;\n", g.Object, u)
+			case "sequence":
+				fmt.Fprintf(&b, "GRANT SELECT ON SEQUENCE %s TO %s;\n", g.Object, u)
+			default:
+				fmt.Fprintf(&b, "GRANT SELECT ON %s TO %s;\n", g.Object, u)
+			}
+		}
+	}
+	listed := 0
+	for _, g := range grants {
+		if g.Kind != "schema" {
+			listed++
+		}
+	}
+	if listed >= readGrantLimit {
+		fmt.Fprintf(&b, "-- Only the first %d objects are listed; run preflight again after these.\n", readGrantLimit)
+	}
+	if can.ReadAllData {
+		fmt.Fprintf(&b, "-- Alternative for every table at once, by a superuser (or a role with\n-- ADMIN OPTION on pg_read_all_data):\n-- GRANT pg_read_all_data TO %s;\n", u)
+	}
+	fix = fmt.Sprintf("Run the grant script from the evidence (fix_sql) in database %s: each block as the role in its header (%s), or as a superuser; then run preflight again. ", qdb, strings.Join(limitList(owners, 5), ", "))
+	switch {
+	case can.CanGrantRead:
+		fix += fmt.Sprintf("Or grant pg_read_all_data, which reads every table: %s holds ADMIN OPTION on it and can run GRANT pg_read_all_data TO %s itself.", user, u)
+	case can.ReadAllData:
+		fix += fmt.Sprintf("%s cannot grant pg_read_all_data (only a superuser or a role with ADMIN OPTION on it can; DigitalOcean's doadmin is not a superuser) and cannot grant on tables it does not own, so it cannot fix this alone. ", user)
+		fix += "Either the owners run the script, or " + adminCredentialChoice(user)
+	default:
+		fix += fmt.Sprintf("%s cannot grant on tables it does not own, so it cannot fix this alone. ", user) + "Either the owners run the script, or " + adminCredentialChoice(user)
+	}
+	return fix, b.String()
+}
+
+// adminCredentialChoice is the explicit alternative when the connected user
+// cannot be given what it needs (D133): on Anco, a user created through the
+// API could not be granted pg_read_all_data by doadmin, and the customer's
+// doadmin credential was used in the end.
+func adminCredentialChoice(user string) string {
+	if user == "doadmin" {
+		return "choose to migrate with a credential that has these privileges: the cluster's admin credential, doadmin, is the one connected and is not enough, so the objects' owner or a superuser from the platform. Change the source connection's user (recorded in the audit log) and run preflight again."
+	}
+	return "choose to migrate with the cluster's admin credential (on DigitalOcean, doadmin, which owns what was created through it) instead of " + user + ": change the source connection's user, which is recorded in the audit log, and run preflight again."
+}
+
+// createDatabaseAdvice is the heartbeat_possible remediation (D133, Anco
+// failure 3): only the database owner or a superuser can grant CREATE on it.
+func createDatabaseAdvice(user, u, qdb, owner string) (fix, sql string) {
+	sql = fmt.Sprintf("-- Lets %s create the upwell schema for the heartbeat table.\n-- run as %s\nGRANT CREATE ON DATABASE %s TO %s;\n", u, owner, qdb, u)
+	fix = fmt.Sprintf("Run the fix SQL from the evidence as the database owner (%s) or a superuser: GRANT CREATE ON DATABASE %s TO %s; %s cannot grant it itself. Or ", owner, qdb, u, user) +
+		adminCredentialChoice(user) + " Or turn the heartbeat off in Options (recorded as an accepted risk)."
+	return fix, sql
 }
