@@ -35,7 +35,7 @@ Decisions D117 to D149 are in `docs/DECISIONS.md`; each change has a row in `doc
 | Failed platform grant mid-copy | pass | 42 s | `TestCompatProviderExtensionsDedicatedUsers` | The `pg_buffercache_pages()` grant no longer fails the restore (D121, engine patch 0015), so there is nothing to Skip. Skip itself (R0.4) is not built. |
 | Fixed cause, then Retry | not run |  |  | Not run: Retry (R0.4) is not built. |
 | defaultdb fails; the other three continue | pass | 96 s | `TestExcludeFailedDatabase` | Also on the fixture (screenshots 06, 08, 10): archive failed, three stayed in sync, archive was excluded, and the cutover ran for the three. |
-| Run again after a failure | pass | 0 s | `TestFreshStartReadsTheNewLogFromTheStart` | The new run's errors are shown, not the old run's (D119). |
+| Run again after a failure | pass (unit test) | 0.06 s | `TestFreshStartReadsTheNewLogFromTheStart` | The new run's errors are shown, not the old run's (D119). |
 | Copy process killed | pass | 67 s | `TestCopyProcessDiedSilently` | Failed from the process titles, not only the log (D140). |
 | Row deleted on the target before cutover | pass | 49 s | `TestVerifyDeletedRowBlocksCutover` | NO-GO; `full_compare` names `public.orders` and the key range. |
 | pgbench at 300 TPS during a long base copy | pass | 244 s | `TestEngineKilledUnderLoadLosesNothing` | Not run as written. The nearest test: the engine is killed under pgbench load, with zero rows lost. |
@@ -44,7 +44,21 @@ Decisions D117 to D149 are in `docs/DECISIONS.md`; each change has a row in `doc
 
 ## Full suite
 
-Run 2 on the current head is in progress; this section is updated when it ends.
+Two full runs of the integration suite on PostgreSQL 16, each split over two cluster pairs (55432/55433 and 56016/57016), with engine `0.18+upwell.14`, plus `go test ./internal/...` and `go vet`.
+
+**Run 2 (current head, 153 tests):**
+- 149 passed, 2 failed, 1 skipped.
+- `TestCollationFallbackWarned` and `TestPreflightXMLSupport` failed because of an environment I set up wrongly, not because of the code:
+  - Both had always been skipped in this container, because their PG18 target on port 55434 does not exist here.
+  - I started a packaged PG18 there for this run. These tests need the custom build without ICU and XML support, whose fallbacks they check.
+  - The packaged server has both, and refuses origin grants in databases created from template0. That cluster is stopped again.
+- `TestApplyThroughput` is a measurement that runs only on request (`UPWELL_MEASURE=1`).
+
+**Run 1 (the head before the fixture work, 148 tests):**
+- 140 passed, 2 failed, 6 skipped.
+- `TestEngineConnectionsKeepAlive` needed `ss`, missing in this container until iproute2 was installed.
+- `TestBaseCopyTargetRestarted` restarted another pair's target; that harness bug is fixed.
+- Both pass on rerun, and again in run 2.
 
 ## Bug-hunt log
 

@@ -34,6 +34,7 @@ Work from the customer bundles of 9 December and the recommendations written aft
 | Fixture happy path (Step 3, scenario 1): four databases, base copy, streaming, cutover, verification | pass, 100 s | `TestAncoFixtureHappyPath`: every object Deployed (17, 15, 15, 15), GO; pg_cron jobs are not created on the target (R4.5, open) |
 | Keyless prune (Step 3): 20 000 deletes on a 40 000-row keyless table not applied after 3 min, with no warning | warned (D149); the apply itself is still slow (R1.4 open) | `TestKeylessBulkDeleteApply` |
 | `TestBaseCopyTargetRestarted` restarted the default pair's target even when the suite ran against another pair | fixed (test harness) | the data directory now follows `UPWELL_IT_DST_SOCK` |
+| Full suite on the final head | 149 pass, 2 fail (environment), 1 skip | see `docs/reports/2026-12-10-anco-followup.md`: the two failures need a custom PG18 build this container lacks, and were skipped here before |
 
 ## Data safety after the base copy (Part 1 to 4 request, 2026-10-14), branch `claude/new-session-agkd2d`
 
