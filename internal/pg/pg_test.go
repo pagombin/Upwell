@@ -59,3 +59,22 @@ func TestExplainStartupParameter(t *testing.T) {
 		t.Fatalf("a real timeout explained as %q", err)
 	}
 }
+
+// D130: the Anco target's pooler answered "bouncer config error" for every
+// database it did not know; PgBouncer without auth_user answers "no such
+// database". PostgreSQL's own "does not exist" is not a pooler.
+func TestPoolerRefusal(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"failed to connect to `user=doadmin database=bluebarrydb`: 10.0.0.5:25061 (10.0.0.5): server error: FATAL: bouncer config error (SQLSTATE 08P01)": true,
+		"failed to connect to `user=doadmin database=x`: 127.0.0.1:6436 (127.0.0.1): server error: FATAL: no such database: x (SQLSTATE 08P01)":           true,
+		"failed to connect to `user=doadmin database=x`: server error: FATAL: database \"x\" does not exist (SQLSTATE 3D000)":                             false,
+		"server error: FATAL: unsupported startup parameter: statement_timeout (SQLSTATE 08P01)":                                                          false,
+	} {
+		if got := PoolerRefusal(errors.New(msg)); got != want {
+			t.Errorf("%s: %v, want %v", msg, got, want)
+		}
+		if got := strings.Contains(Explain(errors.New(msg)).Error(), PoolerAdvice); got != want {
+			t.Errorf("Explain(%s) names the direct primary: %v, want %v", msg, got, want)
+		}
+	}
+}

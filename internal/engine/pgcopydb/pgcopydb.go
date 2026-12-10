@@ -79,19 +79,60 @@ func (e *Engine) Capabilities() engine.Capabilities {
 }
 
 const (
-	filtersFile = "filters.ini"
-	splitFile   = "split-tables-larger-than"
+	filtersFile   = "filters.ini"
+	skipItemsFile = "skip-items"
+	splitFile     = "split-tables-larger-than"
 )
 
 var plainName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]*$`)
 
 // writeFilters writes pgcopydb's --filters file leaving out whole schemas.
 // With none it leaves an existing file alone: a resume reuses it.
-func writeFilters(runDir string, schemas []string) error {
-	if len(schemas) == 0 {
+func writeFilters(runDir string, d engine.DatabaseSpec) error {
+	if d.Filters != "" {
+		return os.WriteFile(filepath.Join(runDir, filtersFile), []byte(d.Filters), 0o640)
+	}
+	if len(d.ExcludeSchemas) == 0 {
 		return nil
 	}
-	return os.WriteFile(filepath.Join(runDir, filtersFile), []byte("[exclude-schema]\n"+strings.Join(schemas, "\n")+"\n"), 0o640)
+	return os.WriteFile(filepath.Join(runDir, filtersFile), []byte("[exclude-schema]\n"+strings.Join(d.ExcludeSchemas, "\n")+"\n"), 0o640)
+}
+
+// writeRunFiles writes the filters, skip-items and split files a run reads.
+// A resume keeps the launch's filters (pgcopydb keeps them in its catalog)
+// and adds to the launch's skip list, never shrinks it (D122).
+func writeRunFiles(p engine.RunPlan, d engine.DatabaseSpec) error {
+	if !p.Resume {
+		if err := writeFilters(p.RunDir, d); err != nil {
+			return err
+		}
+	}
+	items := d.SkipItems
+	path := filepath.Join(p.RunDir, skipItemsFile)
+	if p.Resume {
+		if b, err := os.ReadFile(path); err == nil {
+			seen := map[string]bool{}
+			var merged []string
+			for _, l := range append(strings.Split(strings.TrimRight(string(b), "\n"), "\n"), items...) {
+				if l != "" && !seen[l] {
+					seen[l] = true
+					merged = append(merged, l)
+				}
+			}
+			items = merged
+		}
+	}
+	if len(items) > 0 {
+		if err := os.WriteFile(path, []byte(strings.Join(items, "\n")+"\n"), 0o640); err != nil {
+			return err
+		}
+	}
+	if !p.Resume && d.SplitLarger != "" && d.SplitLarger != "off" && d.SplitLarger != "auto" {
+		if err := os.WriteFile(filepath.Join(p.RunDir, splitFile), []byte(d.SplitLarger+"\n"), 0o640); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Plan builds the exact command. It never uses --host/--port (PC12).
@@ -130,7 +171,10 @@ func (e *Engine) Plan(d engine.DatabaseSpec, resume bool) (engine.RunPlan, error
 	// Schemas left out of the copy (D76). pgcopydb keeps its filters in its
 	// catalog, so a resume passes the same file again.
 	filters := filepath.Join(d.RunDir, filtersFile)
-	if len(d.ExcludeSchemas) > 0 {
+	if d.Filters != "" {
+		// A selection (D122): names were checked when it was resolved.
+		args = append(args, "--filters", filters)
+	} else if len(d.ExcludeSchemas) > 0 {
 		for _, n := range d.ExcludeSchemas {
 			if !plainName.MatchString(n) {
 				return engine.RunPlan{}, fmt.Errorf("schema %q cannot be left out of the copy: only plain names are supported", n)
@@ -177,6 +221,20 @@ func (e *Engine) Plan(d engine.DatabaseSpec, resume bool) (engine.RunPlan, error
 		// Patch 0009: the engine's own publication is not restored on the target.
 		env["PGCOPYDB_SKIP_PUBLICATION"] = d.SlotName
 	}
+	// D120: pgcopydb takes psql, pg_dump and pg_restore from PG_CONFIG's
+	// directory, else from the first psql on the PATH.
+	if d.ClientBinDir != "" {
+		if _, err := os.Stat(filepath.Join(d.ClientBinDir, "pg_config")); err == nil {
+			env["PG_CONFIG"] = filepath.Join(d.ClientBinDir, "pg_config")
+		}
+		env["PATH"] = d.ClientBinDir + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	}
+	// Patch 0015: restore entries to leave out, written by Start (D121).
+	if len(d.SkipItems) > 0 {
+		env["PGCOPYDB_SKIP_ITEMS_FILE"] = filepath.Join(d.RunDir, skipItemsFile)
+	} else if _, err := os.Stat(filepath.Join(d.RunDir, skipItemsFile)); err == nil && resume {
+		env["PGCOPYDB_SKIP_ITEMS_FILE"] = filepath.Join(d.RunDir, skipItemsFile)
+	}
 	// No PGOPTIONS: a pooler such as PgBouncer refuses startup options, and
 	// pgcopydb already sets synchronous_commit, maintenance_work_mem and the
 	// timeouts with SET in its own sessions (copydb.c dstSettings).
@@ -193,13 +251,8 @@ func (e *Engine) Start(ctx context.Context, p engine.RunPlan, d engine.DatabaseS
 	if err := pg.WritePassFile(p.PassFile, d.SourceConn, d.TargetConn); err != nil {
 		return err
 	}
-	if err := writeFilters(p.RunDir, d.ExcludeSchemas); err != nil {
+	if err := writeRunFiles(p, d); err != nil {
 		return err
-	}
-	if !p.Resume && d.SplitLarger != "" && d.SplitLarger != "off" && d.SplitLarger != "auto" {
-		if err := os.WriteFile(filepath.Join(p.RunDir, splitFile), []byte(d.SplitLarger+"\n"), 0o640); err != nil {
-			return err
-		}
 	}
 	return e.Runner.Start(ctx, runner.Spec{Instance: p.Instance, Binary: p.Binary, Args: p.Args, Env: p.Env, RunDir: p.RunDir, LogFile: p.LogFile})
 }
@@ -468,7 +521,9 @@ func (e *Engine) Cleanup(ctx context.Context, d engine.DatabaseSpec, opts engine
 		done = append(done, "dropped origin "+d.OriginName)
 	}
 	dst.Close(ctx)
-	if t, err := pg.Connect(ctx, d.TargetConn.WithDB(d.Target), 30*time.Second); err == nil {
+	if opts.KeepTarget {
+		// Nothing inside the target database is touched.
+	} else if t, err := pg.Connect(ctx, d.TargetConn.WithDB(d.Target), 30*time.Second); err == nil {
 		// D112: older builds restored the engine's publication on the target.
 		var had bool
 		if pg.QueryRow(ctx, t, `SELECT EXISTS (SELECT 1 FROM pg_publication WHERE pubname = $1)`, d.SlotName).Scan(&had) == nil && had {
@@ -542,6 +597,25 @@ var (
 
 // Classify returns the failure class implied by one record. Slot loss is
 // decided by the log line, never by the exit code (PC10).
+// CopyProcessGone: clone --follow forks the copy ("pgcopydb: clone") before
+// the streaming sub-process ("pgcopydb: follow", which forks "pgcopydb:
+// follow receive" and the others), and the copy enables the apply in the
+// sentinel before it exits. A follow process without the clone process
+// means the copy ended: the caller tells a finished copy from a dead one by
+// the sentinel (D140).
+func (e *Engine) CopyProcessGone(titles []string) bool {
+	follow, clone := false, false
+	for _, t := range titles {
+		switch {
+		case t == "pgcopydb: clone":
+			clone = true
+		case strings.HasPrefix(t, "pgcopydb: follow"):
+			follow = true
+		}
+	}
+	return follow && !clone
+}
+
 func (e *Engine) Classify(r engine.LogRecord) string {
 	switch {
 	case cleanEnd.MatchString(r.Msg):

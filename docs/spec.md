@@ -784,7 +784,7 @@ The UI uses only the public API, so everything in the UI is scriptable. Base pat
 | `POST /migrations/{id}/acceptances` | Accept a blocker with a reason |
 | `GET /migrations/{id}/plan` | Dry run: commands and estimates per database |
 | `POST /migrations/{id}/start`, `/queue`, `/pause`, `/resume`, `/abort` | Lifecycle |
-| `POST /migrations/{id}/databases/{db}/stop`, `/resume`, `/restart` | Per-database control |
+| `POST /migrations/{id}/databases/{db}/stop`, `/resume`, `/restart`, `/exclude` | Per-database control (exclude: D143) |
 | `POST /migrations/{id}/cutover`, `POST /migrations/{id}/cutover/freeze`, `POST /migrations/{id}/cutover/unfreeze`, `POST /migrations/{id}/cutover/confirm-writers-stopped` | Cutover steps |
 | `POST /migrations/{id}/verify`, `GET /migrations/{id}/verification` | Verification |
 | `POST /migrations/{id}/cleanup` | Remove slots, publications, origins, harness objects, credentials |

@@ -27,6 +27,8 @@ import (
 type DB struct {
 	Source, Target   string
 	SlotName, Origin string
+	// Selection is the database's object selection (D122).
+	Selection Selection
 }
 
 // Permission is the customer permission record summary.
@@ -72,6 +74,7 @@ func cd(id, scope, title, failsAs string) check.Definition {
 // Catalog lists every check this pack runs.
 var Catalog = []check.Definition{
 	cd("customer_permission", check.ScopeMigration, "Customer permission recorded", "hard"),
+	cd("object_selection", check.ScopeDatabase, "Object selection can be migrated as chosen", "hard"),
 	cd("tools", check.ScopeHost, "Engine and client tools installed", "hard"),
 	cd("engine_version", check.ScopeHost, "Engine version supports this migration", "hard"),
 	cd("engine_commit_order", check.ScopeHost, "Engine applies overlapping transactions", "hard"),
@@ -86,12 +89,13 @@ var Catalog = []check.Definition{
 	cd("connect", check.ScopeClusters, "Clusters reachable", "hard"),
 	cd("trusted_sources", check.ScopeClusters, "Droplet allowed on both clusters", "hard"),
 	cd("session_pinning", check.ScopeClusters, "Sessions keep their settings (no transaction pooling)", "hard"),
+	cd("direct_endpoint", check.ScopeClusters, "Endpoint reaches every database (no pooler in the way)", "hard"),
 	cd("same_cluster", check.ScopeClusters, "Source and target are different", "hard"),
 	cd("version_order", check.ScopeClusters, "Target version at least source version", "hard"),
 	cd("primary", check.ScopeClusters, "Both endpoints are primaries", "hard"),
 	cd("connections", check.ScopeClusters, "Free connections", "acceptable"),
 	cd("throughput_sample", check.ScopeClusters, "Throughput estimate", "info"),
-	cd("apply_rate", check.ScopeDatabase, "Commit rate within the engine's apply rate", "warning"),
+	cd("apply_rate", check.ScopeDatabase, "Write rate within the engine's apply rate", "warning"),
 	cd("cdc_throughput", check.ScopeClusters, "Source WAL rate against receive throughput", "warning"),
 	cd("wal_level", check.ScopeSource, "Logical decoding enabled", "hard"),
 	cd("repl_slots", check.ScopeSource, "Free replication slots", "hard"),
@@ -125,6 +129,8 @@ var Catalog = []check.Definition{
 	cd("dst_extra_objects", check.ScopeDatabase, "Objects only on the target", "warning"),
 	cd("dst_database", check.ScopeDatabase, "Target database", "hard"),
 	cd("extensions", check.ScopeDatabase, "Extensions available on the target", "hard"),
+	cd("identity_full_scan", check.ScopeDatabase, "Updates and deletes on keyless tables can keep pace", "warning"),
+	cd("extension_create", check.ScopeDatabase, "The target user can create the extensions", "warning"),
 	cd("xml_support", check.ScopeDatabase, "Target supports xml", "hard"),
 	cd("slot_exists", check.ScopeDatabase, "No leftover replication slot", "hard"),
 	cd("origin_exists", check.ScopeDatabase, "No leftover replication origin", "hard"),
@@ -154,6 +160,13 @@ type Runner struct {
 	srcErr, dstErr   error
 	walRateBps       float64
 	totalSourceBytes int64
+	// scope is what the current database's selection leaves out: table
+	// samples skip it (D122).
+	scope Scope
+	// badEndpoint is set when an endpoint is a pooler that cannot reach the
+	// migrated databases, or a standby (D130): that one blocker stands for
+	// every per-database check, which would only fail with it.
+	badEndpoint bool
 }
 
 // streamingOnly are the checks an offline migration does not need: it
@@ -211,7 +224,7 @@ func (r *Runner) Run(ctx context.Context) {
 	if r.dst != nil {
 		r.targetChecks(ctx)
 	}
-	if r.src != nil && r.dst != nil {
+	if r.src != nil && r.dst != nil && !r.badEndpoint {
 		for _, d := range e.Databases {
 			r.databaseChecks(ctx, d)
 		}
@@ -262,6 +275,24 @@ func (r *Runner) clientVersionCheck() {
 	t := time.Now()
 	srcMajor := r.srcVer / 10000
 	ev := map[string]any{"source_major": srcMajor, "target_major": r.dstVer / 10000}
+	// Without a configured directory the engine uses the source's own
+	// client version (D120): check that one.
+	if r.Env.PgBinDir == "" {
+		dir, maj, found := ClientDirFor(srcMajor)
+		ev["client_dir"], ev["client_major"] = dir, maj
+		dstMajor := r.dstVer / 10000
+		switch {
+		case !found:
+			r.emit("client_version", "", "", check.Blocker, true, fmt.Sprintf("No PostgreSQL client for version %d or newer is installed on this droplet.", srcMajor),
+				"Run install.sh again; it installs every supported PostgreSQL client version.", ev, t)
+		case dstMajor > 0 && maj > dstMajor:
+			r.emit("client_version", "", "", check.Blocker, true, fmt.Sprintf("The source runs PostgreSQL %d and the target %d, but the nearest client installed is %d: its schema restore writes settings PostgreSQL %d refuses (for example transaction_timeout).", srcMajor, dstMajor, maj, dstMajor),
+				fmt.Sprintf("Run install.sh again; it installs the PostgreSQL %d client alongside the others.", srcMajor), ev, t)
+		default:
+			ok(r, "client_version", "", "", fmt.Sprintf("The engine uses the PostgreSQL %d client tools for this PostgreSQL %d source (%s).", maj, srcMajor, dir), ev, t)
+		}
+		return
+	}
 	low := []string{}
 	for _, tool := range []string{"pg_dump", "pg_restore"} {
 		maj, out, err := toolMajor(r.bin(tool))
@@ -406,9 +437,16 @@ func (r *Runner) clusterChecks(ctx context.Context) {
 		}
 		t = time.Now()
 		conn, err := pg.Connect(ctx, side.c, 30*time.Second)
-		if err != nil {
+		if err != nil && pg.PoolerRefusal(err) {
+			// A pooler answered, so the droplet reaches it: one blocker (D130).
+			r.emit("connect", side.name, "", check.Blocker, true, fmt.Sprintf("The %s endpoint %s:%d is a connection pooler that does not know the database %s (it answered %q); %s.", side.name, side.c.Host, side.c.Port, side.c.DBName, pg.PoolerReply(err), pg.PoolerAdvice),
+				poolerFix, map[string]any{"error": err.Error(), "pooler": true}, t)
+			r.emit("trusted_sources", side.name, "", check.Info, false, "Not checked: the endpoint is a connection pooler.", "", map[string]any{}, t)
+		} else if err != nil {
 			r.emit("connect", side.name, "", check.Blocker, true, fmt.Sprintf("Upwell cannot connect to the %s cluster: %v", side.name, err), "Check the connection details and that this droplet is a trusted source.", map[string]any{"error": err.Error()}, t)
 			r.emit("trusted_sources", side.name, "", check.Blocker, true, "Not confirmed: the connection failed.", "Add this droplet to the cluster's trusted sources in the control panel.", map[string]any{}, t)
+		}
+		if err != nil {
 			if side.name == "source" {
 				r.srcErr = err
 			} else {
@@ -435,6 +473,7 @@ func (r *Runner) clusterChecks(ctx context.Context) {
 		}
 		t = time.Now()
 		r.sessionCheck(ctx, side.name, conn, side.c, t)
+		r.endpointCheck(ctx, side.name, side.c)
 		if side.name == "source" {
 			r.src, r.srcVer = conn, ver
 		} else {
@@ -463,7 +502,13 @@ func (r *Runner) clusterChecks(ctx context.Context) {
 	p.row(r.src, `SELECT pg_is_in_recovery()`).Scan(&sRec)
 	p.row(r.dst, `SELECT pg_is_in_recovery()`).Scan(&dRec)
 	if sRec || dRec {
-		p.emit(check.Blocker, true, "One endpoint is a standby; both must be primaries.", "Use the primary's connection details, not a read-only node's.", map[string]any{"source_standby": sRec, "target_standby": dRec})
+		// D130: one blocker; the per-database checks would fail with it.
+		r.badEndpoint = p.err == nil
+		which := map[bool]string{true: "source", false: "target"}[sRec]
+		if sRec && dRec {
+			which = "source and target"
+		}
+		p.emit(check.Blocker, true, fmt.Sprintf("The %s endpoint is a standby (pg_is_in_recovery() is true); both must be primaries: %s.", which, pg.PoolerAdvice), poolerFix, map[string]any{"source_standby": sRec, "target_standby": dRec})
 	} else {
 		p.ok("Both endpoints are primaries.", map[string]any{"source_standby": false, "target_standby": false})
 	}
@@ -480,6 +525,50 @@ func (r *Runner) clusterChecks(ctx context.Context) {
 	} else {
 		p.ok(fmt.Sprintf("About %d connections needed; %d free on the source and %d on the target.", need, sFree, dFree), ev)
 	}
+}
+
+// poolerFix is the remediation for an endpoint that is a pooler unable to
+// reach the migrated databases, or a standby (D130).
+const poolerFix = "Enter the cluster's direct primary host and port (on DigitalOcean the connection details' direct port, 25060, not the pool port), then run preflight again. " +
+	"A pooler in session mode that knows every database works, but the direct primary is preferred; a pooler in transaction mode never does."
+
+// endpointCheck connects to every migrated database through the side's
+// endpoint (D130, Anco failure 1). The Anco target was PgBouncer knowing
+// only defaultdb: the maintenance connection worked and every database's
+// checks then failed with "bouncer config error". A refusal by a pooler is
+// one blocker; other connection errors (a target database not created yet)
+// are left to the checks that own them.
+func (r *Runner) endpointCheck(ctx context.Context, side string, c pg.Conn) {
+	t := time.Now()
+	var refused []string
+	var first error
+	for _, d := range r.Env.Databases {
+		name := d.Source
+		if side == "target" {
+			name = d.Target
+		}
+		if name == c.DBName {
+			continue
+		}
+		conn, err := pg.Connect(ctx, c.WithDB(name), 30*time.Second)
+		if err == nil {
+			conn.Close(ctx)
+		} else if pg.PoolerRefusal(err) {
+			refused = append(refused, name)
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	ev := map[string]any{"host": c.Host, "port": c.Port, "refused": refused}
+	if len(refused) > 0 {
+		r.badEndpoint = true
+		ev["error"] = first.Error()
+		r.emit("direct_endpoint", side, "", check.Blocker, true, fmt.Sprintf("The %s endpoint %s:%d is a connection pooler that does not know %d of the databases to migrate (%s): it answered %q. Every check of those databases would fail the same way; %s.",
+			side, c.Host, c.Port, len(refused), strings.Join(limitList(refused, 5), ", "), pg.PoolerReply(first), pg.PoolerAdvice), poolerFix, ev, t)
+		return
+	}
+	ok(r, "direct_endpoint", side, "", fmt.Sprintf("Every database to migrate is reachable through the %s endpoint.", side), ev, t)
 }
 
 func freeConns(p *probe, c *pgx.Conn) int {
@@ -712,6 +801,9 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 		return
 	}
 	defer sc.Close(ctx)
+	r.scope = Scope{}
+	defer func() { r.scope = Scope{} }()
+	r.selectionCheck(ctx, sc, d)
 
 	// Replication-protocol connection.
 	t = time.Now()
@@ -722,11 +814,34 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	}
 
 	p := r.probe(ctx, "read_privs", "", d.Source)
+	// A table is unreadable without SELECT on it or USAGE on its schema.
+	const userRels = `c.relkind IN ('r','p','S') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'`
 	noRead, noReadN := p.sample(sc, `SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-		WHERE c.relkind IN ('r','p','S') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'
-		AND NOT has_table_privilege(c.oid,'SELECT')`, 50)
+		WHERE `+userRels+` AND NOT (has_table_privilege(c.oid,'SELECT') AND has_schema_privilege(n.oid,'USAGE'))`, 50)
 	if noReadN > 0 {
-		p.emit(check.Blocker, true, fmt.Sprintf("%s cannot read %d table(s) or sequence(s), for example %s.", e.Source.User, noReadN, noRead[0]), "Grant SELECT on them to the admin user, or migrate as their owner.", map[string]any{"unreadable": noRead, "count": noReadN})
+		// The exact grants, each under the role that can run it (D133). The
+		// public schema of PostgreSQL 15 and later is owned by
+		// pg_database_owner, which means the database's owner.
+		var raw []byte
+		var u, qdb string
+		var can grantAbility
+		p.row(sc, `SELECT quote_ident(current_user), quote_ident(current_database()), r.rolsuper, to_regrole('pg_read_all_data') IS NOT NULL,
+			r.rolsuper OR COALESCE(pg_has_role(to_regrole('pg_read_all_data'), 'MEMBER WITH ADMIN OPTION'), false)
+			FROM pg_roles r WHERE r.rolname = current_user`).Scan(&u, &qdb, &can.Super, &can.ReadAllData, &can.CanGrantRead)
+		p.row(sc, `SELECT coalesce(json_agg(x), '[]') FROM (
+			SELECT * FROM (SELECT quote_ident(pg_get_userbyid(c.relowner)) AS owner, format('%I.%I', n.nspname, c.relname) AS object, CASE c.relkind WHEN 'S' THEN 'sequence' ELSE 'table' END AS kind
+				FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE `+userRels+` AND NOT has_table_privilege(c.oid,'SELECT') ORDER BY 1, 2 LIMIT `+strconv.Itoa(readGrantLimit)+`) t
+			UNION ALL
+			SELECT DISTINCT quote_ident(pg_get_userbyid(CASE WHEN n.nspowner = (SELECT oid FROM pg_roles WHERE rolname = 'pg_database_owner')
+					THEN (SELECT datdba FROM pg_database WHERE datname = current_database()) ELSE n.nspowner END)), quote_ident(n.nspname), 'schema'
+				FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE `+userRels+` AND NOT has_schema_privilege(n.oid,'USAGE')) x`).Scan(&raw)
+		var grants []readGrant
+		if p.err == nil {
+			p.fail(json.Unmarshal(raw, &grants))
+		}
+		fix, sql := readPrivsAdvice(e.Source.User, u, qdb, grants, can)
+		p.emit(check.Blocker, true, fmt.Sprintf("%s cannot read %d table(s) or sequence(s), for example %s.", e.Source.User, noReadN, noRead[0]), fix,
+			map[string]any{"unreadable": noRead, "count": noReadN, "ability": can, "fix_sql": sql})
 	} else {
 		p.ok("Every table and sequence is readable.", map[string]any{"unreadable": []string{}, "count": 0})
 	}
@@ -780,15 +895,17 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	}
 
 	// Row-level security that applies to the admin user: the engine's COPY
-	// would return only the rows its policies allow, silently.
+	// would return only the rows its policies allow, silently. An extension's
+	// own tables are not copied as tables (D144).
 	p = r.probe(ctx, "row_security", "", d.Source)
 	rls, rlsN := p.sample(sc, `SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
 		WHERE c.relkind IN ('r','p') AND c.relrowsecurity AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_temp%'
 		AND NOT (SELECT rolbypassrls OR rolsuper FROM pg_roles WHERE rolname=current_user)
-		AND (c.relforcerowsecurity OR NOT pg_has_role(c.relowner, 'USAGE'))`, 100)
+		AND (c.relforcerowsecurity OR NOT pg_has_role(c.relowner, 'USAGE'))
+		AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')`, 100)
 	if rlsN > 0 {
 		p.emit(check.Blocker, true, fmt.Sprintf("%d table(s) have row-level security that applies to %s (for example %s): the copy would contain only the rows its policies allow, and verification cannot read them all.", rlsN, e.Source.User, rls[0]),
-			"Disable or relax the policies for the migration (ALTER TABLE ... NO FORCE ROW LEVEL SECURITY when the admin user owns the table), or migrate with a user that bypasses row-level security.", map[string]any{"tables": rls})
+			"Disable or relax the policies for the migration (ALTER TABLE ... NO FORCE ROW LEVEL SECURITY when the admin user owns the table), or migrate with a user that bypasses row-level security. Only a superuser can give a role BYPASSRLS (ALTER ROLE ... BYPASSRLS): a non-superuser admin such as DigitalOcean's doadmin cannot; otherwise "+adminCredentialChoice(e.Source.User), map[string]any{"tables": rls})
 	} else {
 		p.ok("No row-level security hides rows from the migration.", map[string]any{})
 	}
@@ -817,6 +934,22 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 			"Add a primary key if the table can hold identical rows.", map[string]any{"tables": fullNoKey})
 	} else {
 		p.ok("Every table with full replica identity has a unique key.", map[string]any{})
+	}
+
+	// D149: with REPLICA IDENTITY FULL and no index at all, every UPDATE
+	// or DELETE the engine applies finds its row by scanning the table: a
+	// bulk delete of k rows costs k scans. 20 000 deletes on a 40 000-row
+	// table had not applied after 3 minutes in the Anco-like fixture.
+	p = r.probe(ctx, "identity_full_scan", "", d.Source)
+	scans, scansN := p.sample(sc, `SELECT format('%I.%I (about %s rows)', n.nspname, c.relname, c.reltuples::bigint) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+		WHERE c.relkind = 'r' AND c.relreplident='f' AND c.reltuples >= 10000 AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_temp%'
+		AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisvalid)
+		AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = 'pg_class'::regclass AND x.objid = c.oid AND x.deptype = 'e') ORDER BY c.reltuples DESC`, 100)
+	if scansN > 0 {
+		p.emit(check.Warning, false, fmt.Sprintf("%d table(s) with REPLICA IDENTITY FULL have no index at all (for example %s). The target applies each updated or deleted row by scanning the whole table, so a bulk UPDATE or DELETE of many rows (a nightly prune) can take hours to apply, and the migration falls behind meanwhile.", scansN, scans[0]),
+			"Give these tables a primary key, or at least an index on a selective column (the target gets the same index), before the migration starts; or stop bulk updates and deletes on them until the cutover.", map[string]any{"tables": scans})
+	} else {
+		p.ok("Every table with full replica identity has an index the target can use to find rows.", map[string]any{"tables": []string{}})
 	}
 
 	simple := []struct{ id, q, msg, fix, names string }{
@@ -922,8 +1055,13 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	}
 	p = r.probe(ctx, "dst_conflicts", "", d.Source)
 	p.fail(tcErr)
+	// An extension's members (pg_buffercache's view, pg_stat_statements) are
+	// the extension's, not the customer's: on both sides they are left out,
+	// and the extension itself is compared by the extensions check (D131,
+	// Anco failure 11).
 	objQ := `SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-		WHERE c.relkind IN ('r','p','S','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema','upwell') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' ORDER BY 1`
+		WHERE c.relkind IN ('r','p','S','v','m','f') AND n.nspname NOT IN ('pg_catalog','information_schema','upwell') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%'
+		AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') ORDER BY 1`
 	srcObjs := p.strings(sc, objQ)
 	var dstObjs []string
 	if tc != nil {
@@ -931,7 +1069,11 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	}
 	srcSet := map[string]bool{}
 	for _, o := range srcObjs {
-		srcSet[o] = true
+		// A relation the object selection leaves out is not copied: the
+		// target's own of that name stays untouched (D122).
+		if r.scope.Keeps(o) {
+			srcSet[o] = true
+		}
 	}
 	var conflicts, extra []string
 	for _, o := range dstObjs {
@@ -959,8 +1101,19 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	for _, n := range p.strings(r.dst, `SELECT name FROM pg_available_extensions`) {
 		avail[n] = true
 	}
-	var missingExt, providerExt []string
+	// An extension already installed in the target database (created there
+	// by a superuser, as pgextwlist does, or by the platform) is satisfied.
+	installed := map[string]bool{}
+	if tc != nil {
+		for _, n := range p.strings(tc, `SELECT extname FROM pg_extension`) {
+			installed[n] = true
+		}
+	}
+	var missingExt, providerExt, present []string
 	for _, x := range srcExt {
+		if installed[x] {
+			present = append(present, x)
+		}
 		if _, ok := ProviderExtensions[x]; ok {
 			// Left out of the copy at launch (D76); the launch refuses it
 			// if its schema also holds the customer's objects.
@@ -973,10 +1126,44 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	if len(providerExt) > 0 {
 		left = " " + strings.Join(providerExt, ", ") + " is the source provider's own management extension and will be left out of the copy."
 	}
+	if len(present) > 0 {
+		left += " Satisfied because already installed on the target: " + strings.Join(present, ", ") + "."
+	}
 	if len(missingExt) > 0 {
-		p.emit(check.Blocker, true, "These source extensions are not available on the target: "+strings.Join(missingExt, ", ")+"."+left, "Ask for them to be enabled on the Advanced cluster, or remove them from the source.", map[string]any{"missing": missingExt, "source": srcExt, "left_out": providerExt})
+		p.emit(check.Blocker, true, "These source extensions are not available on the target: "+strings.Join(missingExt, ", ")+"."+left, "Ask for them to be enabled on the Advanced cluster, or remove them from the source.", map[string]any{"missing": missingExt, "source": srcExt, "left_out": providerExt, "installed_on_target": present})
 	} else {
-		p.ok(fmt.Sprintf("All %d source extension(s) are available on the target.%s", len(srcExt)-len(providerExt), left), map[string]any{"source": srcExt, "left_out": providerExt})
+		p.ok(fmt.Sprintf("All %d source extension(s) are available on the target.%s", len(srcExt)-len(providerExt), left), map[string]any{"source": srcExt, "left_out": providerExt, "installed_on_target": present})
+	}
+
+	// D145: an extension the target database does not have yet is created
+	// by the target user at launch. PostgreSQL lets a non-superuser create
+	// only a trusted extension; anything else needs the platform's allow
+	// list (pgextwlist, as on DigitalOcean) or a superuser. The allow list
+	// is not always visible to a session, so this is a warning.
+	cp := r.probe(ctx, "extension_create", "", d.Source)
+	var dstSuper bool
+	var allow string
+	cp.rowMaybe(r.dst, `SELECT rolsuper, coalesce(current_setting('extwlist.extensions', true), '') FROM pg_roles WHERE rolname = current_user`, nil, &dstSuper, &allow)
+	allowed := map[string]bool{}
+	for _, n := range strings.Split(allow, ",") {
+		allowed[strings.TrimSpace(n)] = true
+	}
+	trusted := map[string]bool{}
+	for _, n := range cp.strings(r.dst, `SELECT v.name FROM pg_available_extension_versions v JOIN pg_available_extensions a ON a.name = v.name AND a.default_version = v.version WHERE v.trusted`) {
+		trusted[n] = true
+	}
+	var cannot []string
+	for _, x := range srcExt {
+		if _, prov := ProviderExtensions[x]; prov || installed[x] || !avail[x] || dstSuper || trusted[x] || allowed[x] {
+			continue
+		}
+		cannot = append(cannot, x)
+	}
+	if len(cannot) > 0 {
+		cp.emit(check.Warning, false, fmt.Sprintf("As far as Upwell can tell, %s cannot create these extensions on the target: %s. They are not trusted extensions and %s is not a superuser. Unless the platform allows them (DigitalOcean's extension allow list does), the launch fails for this database with \"permission denied to create extension\".", e.Target.User, strings.Join(cannot, ", "), e.Target.User),
+			"Create them in the target database first as a user who can (CREATE EXTENSION ...), or confirm that the platform allows them, then run preflight again.", map[string]any{"extensions": cannot})
+	} else {
+		cp.ok("The target user can create every extension the target database does not have yet.", map[string]any{"extensions": []string{}})
 	}
 
 	// xml columns need a target built with XML support; without it the
@@ -1056,7 +1243,9 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 
 	p = r.probe(ctx, "heartbeat_possible", "", d.Source)
 	var canCreate, hbExists bool
-	p.row(sc, `SELECT has_database_privilege(current_database(),'CREATE')`).Scan(&canCreate)
+	var qUser, qDB, dbOwner string
+	p.row(sc, `SELECT has_database_privilege(current_database(),'CREATE'), quote_ident(current_user), quote_ident(current_database()),
+		quote_ident(pg_get_userbyid((SELECT datdba FROM pg_database WHERE datname = current_database())))`).Scan(&canCreate, &qUser, &qDB, &dbOwner)
 	p.row(sc, `SELECT to_regclass('upwell.heartbeat') IS NOT NULL`).Scan(&hbExists)
 	hbOn := e.Settings.Bool("heartbeat")
 	ev = map[string]any{"heartbeat": hbOn, "can_create": canCreate, "exists": hbExists}
@@ -1066,7 +1255,9 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	case canCreate || hbExists:
 		p.ok("Upwell can create its heartbeat table (schema upwell) on the source.", ev)
 	default:
-		p.emit(check.Blocker, true, e.Source.User+" cannot create the upwell schema for the heartbeat table, and GO requires the final heartbeat.", "Grant CREATE on the database to the admin user, or turn the heartbeat off in Options (recorded as an accepted risk).", ev)
+		fix, sql := createDatabaseAdvice(e.Source.User, qUser, qDB, dbOwner)
+		ev["fix_sql"], ev["database_owner"] = sql, dbOwner
+		p.emit(check.Blocker, true, e.Source.User+" cannot create the upwell schema for the heartbeat table (it has no CREATE on the database, which only the owner, "+dbOwner+", or a superuser can grant), and GO requires the final heartbeat.", fix, ev)
 	}
 
 	p = r.probe(ctx, "write_freeze_available", "", d.Source)
@@ -1134,6 +1325,28 @@ var originFuncs = []string{
 	"pg_replication_origin_session_setup(text)", "pg_replication_origin_session_reset()", "pg_replication_origin_session_is_setup()",
 	"pg_replication_origin_session_progress(boolean)", "pg_replication_origin_xact_setup(pg_lsn,timestamp with time zone)",
 	"pg_replication_origin_xact_reset()", "pg_replication_origin_advance(text,pg_lsn)", "pg_replication_origin_progress(text,boolean)",
+}
+
+// GrantsLostWithDatabase lists the privileges on pg_catalog functions that the
+// connected database's own catalog gives to ordinary roles, such as the
+// platform's grants on the pg_replication_origin_* functions (D142). Function
+// grants are per database: dropping the database loses them, a new one has
+// only what its template had, and a migration user that is not a superuser
+// cannot give them back. Empty for a superuser, who needs none of them.
+func GrantsLostWithDatabase(ctx context.Context, c *pgx.Conn) ([]string, error) {
+	var super bool
+	if err := pg.QueryRow(ctx, c, `SELECT rolsuper FROM pg_roles WHERE rolname = current_user`).Scan(&super); err != nil {
+		return nil, err
+	}
+	if super {
+		return nil, nil
+	}
+	// Grantees below FirstNormalObjectId are PUBLIC and the predefined
+	// roles, whose grants every database gets from initdb.
+	return pg.QueryStrings(ctx, c, `SELECT DISTINCT format('EXECUTE on %s to %s', p.oid::regprocedure, pg_get_userbyid(a.grantee))
+		FROM pg_proc p CROSS JOIN LATERAL aclexplode(p.proacl) a
+		WHERE p.pronamespace = 'pg_catalog'::regnamespace AND a.grantee >= 16384 AND a.grantee <> p.proowner
+		ORDER BY 1`)
 }
 
 // TargetApplyPrivileges checks what pgcopydb's apply needs on the target
@@ -1205,7 +1418,8 @@ func (r *Runner) samplingChecks(ctx context.Context) {
 	// check that depends on it says it could not check.
 	sample := r.probe(ctx, "throughput_sample", "", "")
 	var a, b string
-	// Commit rate per database, sampled over the same window (F11: the engine
+	// Commit rate per database, sampled over the same window; shown beside the
+	// row changes the apply_rate check compares (F11: the engine
 	// applies a limited number of transactions a second).
 	commits := func() map[string]int64 {
 		out := map[string]int64{}
@@ -1224,7 +1438,34 @@ func (r *Runner) samplingChecks(ctx context.Context) {
 		sample.fail(rows.Err())
 		return out
 	}
-	c0 := commits()
+	// Rows inserted, updated and deleted per database (D132, Anco failure
+	// 7): xact_commit counts read-only transactions too, and the Anco source
+	// committed 97 a second while writing a few. pg_stat_user_tables is per
+	// database, so each needs its own connection.
+	conns := map[string]*pgx.Conn{}
+	defer func() {
+		for _, c := range conns {
+			c.Close(ctx)
+		}
+	}()
+	for _, d := range e.Databases {
+		c, err := pg.Connect(ctx, e.Source.WithDB(d.Source), 30*time.Second)
+		if err != nil {
+			sample.fail(err)
+			continue
+		}
+		conns[d.Source] = c
+	}
+	rowChanges := func() map[string]int64 {
+		out := map[string]int64{}
+		for name, c := range conns {
+			var n int64
+			sample.row(c, `SELECT COALESCE(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::bigint FROM pg_stat_user_tables`).Scan(&n)
+			out[name] = n
+		}
+		return out
+	}
+	c0, w0 := commits(), rowChanges()
 	sample.row(r.src, `SELECT pg_current_wal_lsn()::text`).Scan(&a)
 	select {
 	case <-ctx.Done():
@@ -1232,7 +1473,7 @@ func (r *Runner) samplingChecks(ctx context.Context) {
 	case <-time.After(time.Duration(secs) * time.Second):
 	}
 	sample.row(r.src, `SELECT pg_current_wal_lsn()::text`).Scan(&b)
-	c1 := commits()
+	c1, w1 := commits(), rowChanges()
 	r.walRateBps = float64(pg.LSNDiff(b, a)) / float64(secs)
 	mibs := e.Settings.Float("assumed_throughput_mibs")
 	if mibs <= 0 {
@@ -1251,7 +1492,11 @@ func (r *Runner) samplingChecks(ctx context.Context) {
 	} else {
 		p.ok(fmt.Sprintf("The source writes %s of WAL per second, well within the assumed rate.", humanBytes(r.walRateBps)), ev)
 	}
-	// Transactions per second per database against the engine's apply rate.
+	// Rows changed per second per database against the engine's apply rate.
+	// assumed_apply_tps is measured with single-row transactions, so one row
+	// a transaction is the worst case: transactions that change several rows
+	// apply more rows a second. Read-only transactions cost the apply
+	// nothing and are no longer counted (D132).
 	applyTPS := e.Settings.Float("assumed_apply_tps")
 	if applyTPS <= 0 {
 		applyTPS = 5
@@ -1259,14 +1504,16 @@ func (r *Runner) samplingChecks(ctx context.Context) {
 	for _, d := range e.Databases {
 		p := r.probe(ctx, "apply_rate", "", d.Source)
 		p.fail(sample.err)
-		// Upwell's own sampling connections commit too; one a second is noise.
+		rows := float64(w1[d.Source]-w0[d.Source]) / float64(secs)
 		tps := float64(c1[d.Source]-c0[d.Source]) / float64(secs)
-		dev := map[string]any{"_commits_per_s": tps, "assumed_apply_tps": applyTPS, "_sample_seconds": secs}
-		if tps > applyTPS*0.8 {
-			p.emit(check.Warning, false, fmt.Sprintf("This database commits %.1f transactions a second; pgcopydb 0.18 applied about %.0f a second in testing, so the target could fall further and further behind.", tps, applyTPS),
-				"Measure on this droplet with a test migration first (the In sync state and the cutover lag gate show whether it keeps up), or migrate during a quieter period.", dev)
+		dev := map[string]any{"_row_changes_per_s": rows, "_commits_per_s": tps, "_wal_rate_bytes_per_s": r.walRateBps, "assumed_apply_tps": applyTPS, "_sample_seconds": secs}
+		measured := fmt.Sprintf("Over a %d s sample this database inserted, updated or deleted %.1f rows a second (pg_stat_user_tables; it committed %.1f transactions a second, read-only ones included, which the engine does not apply), and the source cluster wrote %s of WAL a second.",
+			secs, rows, tps, humanBytes(r.walRateBps))
+		if rows > applyTPS*0.8 {
+			p.emit(check.Warning, false, measured+fmt.Sprintf(" The engine is assumed to apply %.0f single-row transactions a second (assumed_apply_tps): if each row change is its own transaction, the target could fall further and further behind; transactions that change several rows apply faster.", applyTPS),
+				"Measure the engine's apply rate on this droplet (Preflight, Measure apply rate) and calibrate assumed_apply_tps, or migrate during a quieter period; the In sync state and the cutover lag gate show whether it keeps up.", dev)
 		} else {
-			p.ok(fmt.Sprintf("This database commits %.1f transactions a second, within the assumed apply rate of %.0f.", tps, applyTPS), dev)
+			p.ok(measured+fmt.Sprintf(" That is within the assumed apply rate of %.0f single-row transactions a second, even with one row a transaction.", applyTPS), dev)
 		}
 	}
 	p = r.probe(ctx, "slot_wal_cap", "", "")
@@ -1398,7 +1645,7 @@ var engineVersionRe = regexp.MustCompile(`^v?(\d+)\.(\d+)`)
 
 // EngineBuildRequired is the pgcopydb build deploy/install.sh makes: the
 // v0.18 tag with the patches in deploy/pgcopydb.
-const EngineBuildRequired = "0.18+upwell.12"
+const EngineBuildRequired = "0.18+upwell.14"
 
 var enginePatchRe = regexp.MustCompile(`\+upwell\.(\d+)`)
 
@@ -1415,6 +1662,17 @@ func EngineApplyUnthrottled(v string) bool {
 	}
 	n, _ := strconv.Atoi(m[1])
 	return n >= 5
+}
+
+// EngineFiltersChanges reports whether the build drops changes to tables
+// its filters leave out under test_decoding too (patch 0016, D122).
+func EngineFiltersChanges(v string) bool {
+	m := enginePatchRe.FindStringSubmatch(v)
+	if m == nil {
+		return false
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n >= 14
 }
 
 func EngineCommitOrderFixed(v string) bool {

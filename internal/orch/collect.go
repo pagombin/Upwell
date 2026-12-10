@@ -300,7 +300,7 @@ func (c *collector) sample(ctx context.Context, m Migration, dbs []Database) {
 			if err == nil {
 				var t *pgx.Conn
 				if t, err = pg.Connect(ctx, dst.WithDB(d.TargetName), 20*time.Second); err == nil {
-					diff, err = pgpack.SchemaDrift(ctx, s, t)
+					diff, err = pgpack.SchemaDrift(ctx, s, t, c.o.scopeOf(ctx, m, src, d))
 					t.Close(ctx)
 				} else {
 					err = fmt.Errorf("target: %w", err)
@@ -897,6 +897,38 @@ func humanDuration(s float64) string {
 
 // Drift returns the schema differences last seen for a database while it
 // streamed.
+// forgetDB drops what was measured of a database's earlier attempts (D141):
+// a fresh start must not be judged by them (an apply watchdog's old origin
+// would read as stalled, an old heartbeat lag as current).
+func (c *collector) forgetDB(mig string, d Database) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.drift, d.ID)
+	delete(c.apply, d.ID)
+	delete(c.copyProg, d.ID)
+	delete(c.copyBusy, d.ID)
+	delete(c.snapWait, d.ID)
+	delete(c.hb, d.ID)
+	delete(c.prev, mig+"|"+d.ID+"|replay")
+	prefix := mig + "|" + d.SourceName + "|"
+	for k := range c.last {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.last, k)
+			delete(c.lastAt, k)
+		}
+	}
+	cdcMarks.Delete(d.ID)
+}
+
+// forgetDB drops the alert windows of a database's earlier attempts.
+func (a *alerter) forgetDB(dbID string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.backlog, dbID)
+	delete(a.growing, dbID)
+	delete(a.headroom, dbID)
+}
+
 func (c *collector) Drift(dbID string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()

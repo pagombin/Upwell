@@ -1,0 +1,289 @@
+diff --git a/src/bin/pgcopydb/ld_stream.c b/src/bin/pgcopydb/ld_stream.c
+index 352d097..49ffa55 100644
+--- a/src/bin/pgcopydb/ld_stream.c
++++ b/src/bin/pgcopydb/ld_stream.c
+@@ -505,6 +505,103 @@ stream_recv_upstream_done(StreamSpecs *specs, int pipe_read_fd)
+ }
+ 
+ 
++/*
++ * Upwell patch (upwell-16): stream_table_is_filtered tells whether the
++ * source filters leave a table out of the migration, from its raw schema
++ * and table names. The base copy applies the filters in its catalog queries,
++ * and pgoutput through the publication, but test_decoding streamed every
++ * table: an excluded table's changes were applied on the target, where the
++ * table is missing (the apply stopped) or, worse, where a table of that
++ * name exists and is not the migration's.
++ */
++bool
++stream_table_is_filtered(SourceFilters *filters, const char *nspname,
++						 const char *relname)
++{
++	if (filters == NULL || filters->type == SOURCE_FILTER_TYPE_NONE)
++	{
++		return false;
++	}
++
++	for (int i = 0; i < filters->excludeSchemaList.count; i++)
++	{
++		if (streq(filters->excludeSchemaList.array[i].nspname, nspname))
++		{
++			return true;
++		}
++	}
++
++	for (int i = 0; i < filters->excludeTableList.count; i++)
++	{
++		if (streq(filters->excludeTableList.array[i].nspname, nspname) &&
++			streq(filters->excludeTableList.array[i].relname, relname))
++		{
++			return true;
++		}
++	}
++
++	if (filters->includeOnlySchemaList.count > 0)
++	{
++		bool found = false;
++
++		for (int i = 0; i < filters->includeOnlySchemaList.count && !found; i++)
++		{
++			found = streq(filters->includeOnlySchemaList.array[i].nspname, nspname);
++		}
++
++		if (!found)
++		{
++			return true;
++		}
++	}
++
++	if (filters->includeOnlyTableList.count > 0)
++	{
++		for (int i = 0; i < filters->includeOnlyTableList.count; i++)
++		{
++			if (streq(filters->includeOnlyTableList.array[i].nspname, nspname) &&
++				streq(filters->includeOnlyTableList.array[i].relname, relname))
++			{
++				return false;
++			}
++		}
++		return true;
++	}
++
++	return false;
++}
++
++
++/*
++ * Upwell patch (upwell-16): stream_unquote_ident turns an identifier as
++ * test_decoding prints it (quoted only when needed, with "" for a quote)
++ * into its raw name.
++ */
++void
++stream_unquote_ident(const char *ident, char *out, size_t size)
++{
++	size_t len = strlen(ident);
++
++	if (len < 2 || ident[0] != '"' || ident[len - 1] != '"')
++	{
++		strlcpy(out, ident, size);
++		return;
++	}
++
++	size_t j = 0;
++
++	for (size_t i = 1; i < len - 1 && j + 1 < size; i++)
++	{
++		if (ident[i] == '"' && ident[i + 1] == '"')
++		{
++			i++;
++		}
++		out[j++] = ident[i];
++	}
++	out[j] = '\0';
++}
++
++
+ /*
+  * stream_init_context initializes a LogicalStreamContext.
+  */
+diff --git a/src/bin/pgcopydb/ld_stream.h b/src/bin/pgcopydb/ld_stream.h
+index 9a808d4..8cac8db 100644
+--- a/src/bin/pgcopydb/ld_stream.h
++++ b/src/bin/pgcopydb/ld_stream.h
+@@ -819,6 +819,10 @@ bool AllocateLogicalMessageTuple(LogicalMessageTuple *tuple, int count);
+ bool prepareTestDecodingMessage(LogicalStreamContext *context);
+ 
+ bool parseTestDecodingMessageActionAndXid(LogicalStreamContext *context);
++bool stream_table_is_filtered(SourceFilters *filters, const char *nspname,
++							  const char *relname);
++void stream_unquote_ident(const char *ident, char *out, size_t size);
++
+ bool parseTestDecodingTruncateTables(const char *message,
+ 									 LogicalMessageRelation **tables,
+ 									 int *count);
+diff --git a/src/bin/pgcopydb/ld_test_decoding.c b/src/bin/pgcopydb/ld_test_decoding.c
+index d1a544d..ba673dc 100644
+--- a/src/bin/pgcopydb/ld_test_decoding.c
++++ b/src/bin/pgcopydb/ld_test_decoding.c
+@@ -198,6 +198,22 @@ parseTestDecodingMessageActionAndXid(LogicalStreamContext *context)
+ 			metadata->filterOut = true;
+ 		}
+ 
++		/* Upwell patch (upwell-16): tables the migration leaves out */
++		if (!metadata->filterOut && header.action != STREAM_ACTION_TRUNCATE &&
++			privateContext->specs != NULL)
++		{
++			char nsp[PG_NAMEDATALEN] = { 0 };
++			char rel[PG_NAMEDATALEN] = { 0 };
++
++			stream_unquote_ident(header.table.nspname, nsp, sizeof(nsp));
++			stream_unquote_ident(header.table.relname, rel, sizeof(rel));
++
++			if (stream_table_is_filtered(&(privateContext->specs->filters), nsp, rel))
++			{
++				metadata->filterOut = true;
++			}
++		}
++
+ 		metadata->action = header.action;
+ 
+ 		/*
+diff --git a/src/bin/pgcopydb/ld_transform.c b/src/bin/pgcopydb/ld_transform.c
+index 41c4d49..177828a 100644
+--- a/src/bin/pgcopydb/ld_transform.c
++++ b/src/bin/pgcopydb/ld_transform.c
+@@ -43,6 +43,9 @@
+ 
+ static bool streamLogicalTransactionAppendTruncateMore(LogicalTransaction *txn,
+ 													   LogicalTransactionStatement *stmt);
++static bool streamLogicalTransactionAppendTruncate(StreamContext *privateContext,
++												   LogicalTransaction *txn,
++												   LogicalTransactionStatement *stmt);
+ static bool canCoalesceLogicalTransactionStatement(LogicalTransaction *txn,
+ 												   LogicalTransactionStatement *new);
+ static bool coalesceLogicalTransactionStatement(LogicalTransaction *txn,
+@@ -110,6 +113,7 @@ stream_transform_context_init(StreamSpecs *specs)
+ 	 * instead, so set them here too — otherwise sourceDB is NULL and
+ 	 * lookupOrCacheSourceTable() dereferences it.
+ 	 */
++	privateContext->specs = specs;  /* Upwell patch (upwell-16): filters */
+ 	privateContext->sourceDB = specs->sourceDB;
+ 	privateContext->outputDB = specs->outputDB;
+ 	privateContext->replayDB = specs->replayDB;
+@@ -372,13 +376,20 @@ stream_transform_prepare_message(StreamSpecs *specs,
+ 				log_error("pgoutput DML received outside of transaction");
+ 				return false;
+ 			}
+-			(void) streamLogicalTransactionAppendStatement(
+-				&(mesg->command.tx), pgstmt);
+-
+-			if (!streamLogicalTransactionAppendTruncateMore(&(mesg->command.tx),
++			/* Upwell patch (upwell-16): a TRUNCATE keeps only migrated tables */
++			if (pgstmt->action == STREAM_ACTION_TRUNCATE)
++			{
++				if (!streamLogicalTransactionAppendTruncate(privateContext,
++															&(mesg->command.tx),
+ 															pgstmt))
++				{
++					return false;
++				}
++			}
++			else
+ 			{
+-				return false;
++				(void) streamLogicalTransactionAppendStatement(
++					&(mesg->command.tx), pgstmt);
+ 			}
+ 		}
+ 		else
+@@ -1432,11 +1443,17 @@ parseMessage(StreamContext *privateContext, char *message, JSON_Value *json)
+ 				}
+ 			}
+ 
+-			(void) streamLogicalTransactionAppendStatement(txn, stmt);
+-
+-			if (!streamLogicalTransactionAppendTruncateMore(txn, stmt))
++			/* Upwell patch (upwell-16): a TRUNCATE keeps only migrated tables */
++			if (stmt->action == STREAM_ACTION_TRUNCATE)
+ 			{
+-				return false;
++				if (!streamLogicalTransactionAppendTruncate(privateContext, txn, stmt))
++				{
++					return false;
++				}
++			}
++			else
++			{
++				(void) streamLogicalTransactionAppendStatement(txn, stmt);
+ 			}
+ 
+ 			break;
+@@ -1447,6 +1464,68 @@ parseMessage(StreamContext *privateContext, char *message, JSON_Value *json)
+ }
+ 
+ 
++/*
++ * Upwell patch (upwell-16): streamLogicalTransactionAppendTruncate appends a
++ * TRUNCATE statement and its other relations, leaving out the tables the
++ * source filters exclude (test_decoding lists every truncated table; with
++ * CASCADE, the target would otherwise empty a table the migration leaves
++ * out). When none is left, nothing is appended.
++ */
++static bool
++streamLogicalTransactionAppendTruncate(StreamContext *privateContext,
++									   LogicalTransaction *txn,
++									   LogicalTransactionStatement *stmt)
++{
++	SourceFilters *filters =
++		privateContext->specs != NULL ? &(privateContext->specs->filters) : NULL;
++	LogicalMessageTruncate *tr = &(stmt->stmt.truncate);
++
++	int total = 1 + (tr->moreCount > 0 ? tr->moreCount : 0);
++	LogicalMessageRelation *kept =
++		(LogicalMessageRelation *) calloc(total, sizeof(LogicalMessageRelation));
++
++	if (kept == NULL)
++	{
++		log_error(ALLOCATION_FAILED_ERROR);
++		return false;
++	}
++
++	int n = 0;
++
++	for (int i = 0; i < total; i++)
++	{
++		LogicalMessageRelation *rel = i == 0 ? &(tr->table) : &(tr->more[i - 1]);
++		char nsp[PG_NAMEDATALEN] = { 0 };
++		char name[PG_NAMEDATALEN] = { 0 };
++
++		stream_unquote_ident(rel->nspname, nsp, sizeof(nsp));
++		stream_unquote_ident(rel->relname, name, sizeof(name));
++
++		if (stream_table_is_filtered(filters, nsp, name))
++		{
++			log_debug("Leaving %s.%s out of a replicated TRUNCATE: filtered",
++					  rel->nspname, rel->relname);
++			continue;
++		}
++		kept[n++] = *rel;
++	}
++
++	if (n == 0)
++	{
++		free(kept);
++		return true;
++	}
++
++	tr->table = kept[0];
++	tr->more = n > 1 ? kept + 1 : NULL;
++	tr->moreCount = n - 1;
++
++	(void) streamLogicalTransactionAppendStatement(txn, stmt);
++
++	return streamLogicalTransactionAppendTruncateMore(txn, stmt);
++}
++
++
+ /*
+  * Upwell patch (upwell-14): streamLogicalTransactionAppendTruncateMore adds,
+  * after a TRUNCATE statement, one TRUNCATE statement for each other relation

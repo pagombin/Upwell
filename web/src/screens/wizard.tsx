@@ -8,6 +8,7 @@ import { useSession } from "../lib/session";
 import type { Connection, Database, Migration, MigrationView, SettingItem } from "../lib/types";
 import { Card, ComingSoon, Empty, ErrorState, Field, Pill, Skeleton, Tile, Trunc, useAction, useToast } from "../components/ui";
 import { PreflightResults, PreflightSummary, RunPreflightButton, usePreflight } from "./preflight";
+import { SelectionButton } from "./objects";
 
 const STEPS = ["Customer and permission", "Source", "Target", "Databases", "Options", "Preflight", "Plan review"];
 
@@ -194,6 +195,14 @@ function StepDatabases({ v, onDone }: { v: MigrationView; onDone: () => void }) 
     } catch (e) { setErr(e as ApiError); } finally { setBusy(undefined); }
   };
   const upd = (i: number, p: Partial<Database>) => setRows(rows.map((r, j) => (j === i ? { ...r, ...p } : r)));
+  // A saved selection comes back with the database (D122); keep the
+  // include and target edits not yet saved.
+  const reload = async () => {
+    try {
+      const fresh = await api.get<MigrationView>(`/api/v1/migrations/${v.migration.id}`);
+      setRows(rows.map((r) => ({ ...r, selection: fresh.databases.find((d) => d.source_name === r.source_name)?.selection })));
+    } catch (e) { setErr(e as ApiError); }
+  };
   const inc = rows.filter((r) => r.include);
   return (
     <Card title="Databases" actions={<button onClick={discover} disabled={!!busy}>{busy === "discover" && <span className="spin" />}Discover again</button>}>
@@ -202,7 +211,7 @@ function StepDatabases({ v, onDone }: { v: MigrationView; onDone: () => void }) 
         {busy === "discover" && rows.length === 0 ? <Skeleton lines={5} /> : rows.length === 0 ? <Empty title="No databases found">Check the source connection, then discover again.</Empty> : (
           <div className="tablewrap">
             <table className="data" aria-label="Databases to migrate">
-              <thead><tr><th style={{ width: 70 }}>Include</th><th>Source database</th><th>Target database</th><th className="num">Size</th><th className="num">Tables</th><th className="num">Rows (est.)</th><th>Note</th></tr></thead>
+              <thead><tr><th style={{ width: 70 }}>Include</th><th>Source database</th><th>Target database</th><th className="num">Size</th><th className="num">Tables</th><th className="num">Rows (est.)</th><th>Objects</th><th>Note</th></tr></thead>
               <tbody>
                 {rows.map((r, i) => (
                   <tr key={r.source_name}>
@@ -212,6 +221,7 @@ function StepDatabases({ v, onDone }: { v: MigrationView; onDone: () => void }) 
                     <td className="num" title={`${r.size_bytes.toLocaleString("en-US")} bytes`}>{bytes(r.size_bytes)}</td>
                     <td className="num">{count(r.table_count)}</td>
                     <td className="num" title={r.rows_estimate.toLocaleString("en-US")}>{count(r.rows_estimate)}</td>
+                    <td><SelectionButton migrationId={v.migration.id} db={r} disabled={!r.include || !!busy} onSaved={reload} /></td>
                     <td style={{ maxWidth: 260 }}>{r.skip_reason ? <Trunc className="muted">{r.skip_reason}</Trunc> : ""}</td>
                   </tr>
                 ))}

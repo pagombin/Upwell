@@ -76,7 +76,27 @@ func (o *Orchestrator) tidyTarget(ctx context.Context, m Migration, d Database, 
 		return
 	}
 	defer sc.Close(ctx)
-	done, err := pgpack.CopyReplicaIdentities(ctx, sc, tc)
+	// D121: the grants on extension objects the restore left out.
+	if acls, err := pgpack.ExtensionACLsOf(ctx, sc); err != nil {
+		o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "reading the grants on extension objects: %v", err)
+	} else if len(acls.Grants) > 0 {
+		applied, failed := pgpack.ApplyGrants(ctx, tc, acls.Grants)
+		if len(failed) > 0 {
+			o.Event(ctx, m.ID, d.SourceName, "extension_grants", "warning", fmt.Sprintf("%s: %d grant(s) on extension objects could not be applied on the target, which the migration user may not grant (the platform set them on the source). Ask the platform to run them if the applications need them: %s", d.SourceName, len(failed), strings.Join(limitStrings(failed, 5), "; ")), map[string]any{"failed": failed, "applied": applied})
+		} else {
+			o.Event(ctx, m.ID, d.SourceName, "extension_grants", "info", fmt.Sprintf("%s: applied %d grant(s) on extension objects after the copy", d.SourceName, applied), nil)
+		}
+	}
+	var scope pgpack.Scope
+	if d.Selection.Mode != pgpack.SelectAll || len(d.Selection.Objects) > 0 {
+		r, err := pgpack.ResolveSelection(ctx, sc, d.Selection, nil)
+		if err != nil {
+			o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "resolving the object selection: %v", err)
+			return
+		}
+		scope = r.Scope
+	}
+	done, err := pgpack.CopyReplicaIdentities(ctx, sc, tc, scope)
 	if err != nil {
 		o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "copying replica identities to the target: %v", err)
 	}

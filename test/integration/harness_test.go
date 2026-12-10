@@ -40,15 +40,14 @@ import (
 	"github.com/pagombin/upwell/internal/store"
 )
 
-const (
-	sockDir  = "/var/tmp/upwell-spike"
-	srcPort  = 55432
-	password = "spike-password-not-secret"
-)
+const password = "spike-password-not-secret"
 
-// The target can be another cluster, for example a newer major version:
-// UPWELL_IT_DST_PORT=55434 UPWELL_IT_DST_SOCK=/var/tmp/upwell-pg18.
+// The source and the target can be other clusters, for example other major
+// versions: UPWELL_IT_SRC_PORT=56014 UPWELL_IT_SRC_SOCK=/var/tmp/upwell-pg14
+// UPWELL_IT_DST_PORT=57018 UPWELL_IT_DST_SOCK=/var/tmp/upwell-pg18.
 var (
+	sockDir = envStr("UPWELL_IT_SRC_SOCK", "/var/tmp/upwell-spike")
+	srcPort = envInt("UPWELL_IT_SRC_PORT", 55432)
 	dstPort = envInt("UPWELL_IT_DST_PORT", 55433)
 	dstSock = envStr("UPWELL_IT_DST_SOCK", sockDir)
 )
@@ -89,7 +88,13 @@ type Env struct {
 }
 
 func TestMain(m *testing.M) {
-	if out, err := exec.Command("bash", "../../spikes/env/local-clusters.sh", "up").CombinedOutput(); err != nil {
+	// Bring up (or only check) the clusters the tests use, not the defaults.
+	cmd := exec.Command("bash", "../../spikes/env/local-clusters.sh", "up")
+	cmd.Env = append(os.Environ(), "UPWELL_SPIKE_ROOT="+sockDir, fmt.Sprintf("SRC_PORT=%d", srcPort))
+	if dstSock == sockDir {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("DST_PORT=%d", dstPort))
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "local clusters are not available: %v\n%s", err, out)
 		os.Exit(1)
 	}
@@ -421,13 +426,22 @@ func (e *Env) defineMigration(name string, dbs []string, overrides map[string]an
 		sport = p
 		delete(overrides, "_source_port")
 	}
-	e.do("PUT", "/api/v1/migrations/"+m.ID+"/connections/source", map[string]any{"host": "127.0.0.1", "port": sport, "user": "doadmin", "password": password, "sslmode": "disable"}, nil, 200)
+	suser, tuser := "doadmin", "doadmin"
+	if u, ok := overrides["_source_user"].(string); ok {
+		suser = u
+		delete(overrides, "_source_user")
+	}
+	if u, ok := overrides["_target_user"].(string); ok {
+		tuser = u
+		delete(overrides, "_target_user")
+	}
+	e.do("PUT", "/api/v1/migrations/"+m.ID+"/connections/source", map[string]any{"host": "127.0.0.1", "port": sport, "user": suser, "password": password, "sslmode": "disable"}, nil, 200)
 	tport := dstPort
 	if p, ok := overrides["_target_port"].(int); ok {
 		tport = p
 		delete(overrides, "_target_port")
 	}
-	e.do("PUT", "/api/v1/migrations/"+m.ID+"/connections/target", map[string]any{"host": "127.0.0.1", "port": tport, "user": "doadmin", "password": password, "sslmode": "disable", "storage_gb": 100}, nil, 200)
+	e.do("PUT", "/api/v1/migrations/"+m.ID+"/connections/target", map[string]any{"host": "127.0.0.1", "port": tport, "user": tuser, "password": password, "sslmode": "disable", "storage_gb": 100}, nil, 200)
 	e.do("POST", "/api/v1/migrations/"+m.ID+"/discover", nil, nil, 200)
 	var sel []map[string]any
 	for _, d := range dbs {

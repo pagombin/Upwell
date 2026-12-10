@@ -34,3 +34,13 @@ func TestWriteEnvFile(t *testing.T) {
 		t.Error(envQuote(`a"b\c`))
 	}
 }
+
+// TestProcTitle reads a process's title from its command line (D140).
+func TestProcTitle(t *testing.T) {
+	if got := ProcTitle(os.Getpid()); !strings.HasSuffix(got, ".test") {
+		t.Errorf("own title %q", got)
+	}
+	if got := ProcTitles([]int{os.Getpid(), 1 << 30}); len(got) != 1 {
+		t.Errorf("titles %q: a missing process must be left out", got)
+	}
+}

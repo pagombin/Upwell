@@ -39,6 +39,9 @@ wal_sender_timeout = 60s
 log_line_prefix = '%m [%p] %u@%d '
 logging_collector = off
 CONF
+  # EXTRA_CONF: more settings for a new cluster, for example the Anco-like
+  # fixture's shared_preload_libraries (test/integration/anco_test.go).
+  if [[ -n "${EXTRA_CONF:-}" ]]; then printf '%s\n' "$EXTRA_CONF" >>"$dir/postgresql.conf"; fi
   cat >"$dir/pg_hba.conf" <<HBA
 local all postgres trust
 local all all scram-sha-256

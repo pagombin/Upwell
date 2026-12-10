@@ -338,6 +338,9 @@ export function OverviewTab() {
             { key: "slot", label: "Slot", optional: true, sort: (d) => v.live?.[d.source_name]?.slot_retained_bytes ?? -1, render: (d) => { const l = v.live?.[d.source_name] || {}; const ws = ["reserved", "extended", "unreserved", "lost"][l.slot_wal_status ?? -1]; return l.slot_retained_bytes === undefined ? <span className="faint">—</span> : <span className="small" title={`WAL status ${ws || "unknown"}; headroom ${bytes(l.slot_headroom_bytes)}`}>{bytes(l.slot_retained_bytes)} held{ws && ws !== "reserved" ? ` · ${ws}` : ""}</span>; } },
             { key: "hb", label: "Heartbeat", num: true, optional: true, sort: (d) => v.live?.[d.source_name]?.heartbeat_latency_s ?? -1, render: (d) => { const h = v.live?.[d.source_name]?.heartbeat_latency_s; return h === undefined ? "—" : duration(h * 1000); } },
           ]} />
+        {v.databases.some((d) => !d.include && d.last_error?.startsWith("Excluded")) && (
+          <p className="small muted" data-testid="excluded-dbs">Excluded from this migration (target left as it is): {v.databases.filter((d) => !d.include && d.last_error?.startsWith("Excluded")).map((d, i) => <span key={d.id}>{i > 0 && ", "}<Link to={`/migrations/${m.short_id}/databases/${encodeURIComponent(d.source_name)}`}><span className="mono">{d.source_name}</span></Link></span>)}</p>
+        )}
       </Card>
       <TrendsCard metrics={trends.data} from={runFrom} to={now} />
       <div className="grid cols-2">

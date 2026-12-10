@@ -35,12 +35,21 @@ type bouncer struct {
 	mode    string
 	port    int
 	backend int
+	// dbs, when set, are the only databases the pooler knows (no wildcard),
+	// like the pooler in front of the Anco target, which knew only defaultdb.
+	dbs []string
 }
 
 func (b *bouncer) writeIni() {
+	known := fmt.Sprintf("* = host=127.0.0.1 port=%d\n", b.backend)
+	if len(b.dbs) > 0 {
+		known = ""
+		for _, d := range b.dbs {
+			known += fmt.Sprintf("%s = host=127.0.0.1 port=%d\n", d, b.backend)
+		}
+	}
 	ini := fmt.Sprintf(`[databases]
-* = host=127.0.0.1 port=%d
-[pgbouncer]
+%s[pgbouncer]
 listen_addr = 127.0.0.1
 listen_port = %d
 auth_type = plain
@@ -50,7 +59,7 @@ unix_socket_dir =
 logfile = %s/pgbouncer.log
 pidfile = %s/pgbouncer.pid
 default_pool_size = 5
-`, b.backend, b.port, b.dir, b.mode, b.dir, b.dir)
+`, known, b.port, b.dir, b.mode, b.dir, b.dir)
 	os.WriteFile(filepath.Join(b.dir, "pgbouncer.ini"), []byte(ini), 0o644)
 	exec.Command("chown", "-R", "postgres", b.dir).Run()
 }
@@ -77,7 +86,7 @@ func (b *bouncer) kill() {
 	os.Remove(filepath.Join(b.dir, "pgbouncer.pid"))
 }
 
-func startPgBouncerTo(t *testing.T, mode string, port, backend int) (pg.Conn, *bouncer) {
+func startPgBouncerTo(t *testing.T, mode string, port, backend int, dbs ...string) (pg.Conn, *bouncer) {
 	t.Helper()
 	bin, err := exec.LookPath("pgbouncer")
 	if err != nil {
@@ -110,7 +119,7 @@ func startPgBouncerTo(t *testing.T, mode string, port, backend int) (pg.Conn, *b
 		os.RemoveAll(dir)
 	})
 	os.WriteFile(filepath.Join(dir, "users.txt"), []byte(`"doadmin" "`+password+`"`+"\n"), 0o644)
-	b := &bouncer{t: t, bin: bin, dir: dir, mode: mode, port: port, backend: backend}
+	b := &bouncer{t: t, bin: bin, dir: dir, mode: mode, port: port, backend: backend, dbs: dbs}
 	b.start()
 	t.Cleanup(b.kill)
 	c := dstConn

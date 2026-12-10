@@ -244,8 +244,9 @@ type ProbeResult struct {
 	Message string `json:"message"`
 }
 
-// TestConnection runs connectivity, version and privilege probes.
-func TestConnection(ctx context.Context, c pg.Conn, kind string) []ProbeResult {
+// TestConnection runs connectivity, version and privilege probes. dbs are
+// the databases this side of the migration uses, when already chosen.
+func TestConnection(ctx context.Context, c pg.Conn, kind string, dbs ...string) []ProbeResult {
 	var out []ProbeResult
 	conn, err := pg.Connect(ctx, c, 15*time.Second)
 	if err != nil {
@@ -271,6 +272,7 @@ func TestConnection(ctx context.Context, c pg.Conn, kind string) []ProbeResult {
 	} else {
 		out = append(out, ProbeResult{"session", true, "Sessions keep their settings (no transaction pooling)."})
 	}
+	out = append(out, endpointProbes(ctx, conn, c, dbs)...)
 	var repl, super, createdb bool
 	conn.QueryRow(ctx, `SELECT rolreplication, rolsuper, rolcreatedb FROM pg_roles WHERE rolname=current_user`).Scan(&repl, &super, &createdb)
 	if kind == "source" {
@@ -290,6 +292,52 @@ func TestConnection(ctx context.Context, c pg.Conn, kind string) []ProbeResult {
 			msg = "The user cannot " + strings.Join(ap.Missing, " or ") + "."
 		}
 		out = append(out, ProbeResult{"apply_privileges", okAP, msg}, ProbeResult{"createdb", createdb || super, map[bool]string{true: "The user can create databases.", false: "The user cannot create databases."}[createdb || super]})
+	}
+	return out
+}
+
+// endpointProbes tells a primary from a standby, and a direct endpoint from
+// a pooler that cannot reach the migration's databases (D130, Anco failure
+// 1: the target's PgBouncer knew only defaultdb). Without chosen databases
+// it asks for one that cannot exist: PostgreSQL answers that it does not
+// exist, a pooler that knows only some databases refuses it.
+func endpointProbes(ctx context.Context, conn *pgx.Conn, c pg.Conn, dbs []string) []ProbeResult {
+	var out []ProbeResult
+	var rec bool
+	if err := conn.QueryRow(ctx, `SELECT pg_is_in_recovery()`).Scan(&rec); err != nil {
+		out = append(out, ProbeResult{"primary", false, "Could not check whether this is the primary: " + err.Error()})
+	} else if rec {
+		out = append(out, ProbeResult{"primary", false, "This endpoint is a standby (read-only replica); " + pg.PoolerAdvice + "."})
+	} else {
+		out = append(out, ProbeResult{"primary", true, "This endpoint is a primary."})
+	}
+	probe := dbs
+	if len(probe) == 0 {
+		probe = []string{"upwell_endpoint_probe_" + store.NewID()}
+	}
+	var refused []string
+	var first error
+	for _, d := range probe {
+		if d == c.DBName {
+			continue
+		}
+		pc, err := pg.Connect(ctx, c.WithDB(d), 15*time.Second)
+		if err == nil {
+			pc.Close(ctx)
+		} else if pg.PoolerRefusal(err) {
+			refused = append(refused, d)
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	switch {
+	case len(refused) > 0 && len(dbs) > 0:
+		out = append(out, ProbeResult{"endpoint", false, fmt.Sprintf("This endpoint is a connection pooler that does not know %s (it answered %q); %s.", strings.Join(refused, ", "), pg.PoolerReply(first), pg.PoolerAdvice)})
+	case len(refused) > 0:
+		out = append(out, ProbeResult{"endpoint", false, fmt.Sprintf("This endpoint is a connection pooler that knows only some databases (it answered %q for one that does not exist), so it may not reach the databases to migrate; %s.", pg.PoolerReply(first), pg.PoolerAdvice)})
+	default:
+		out = append(out, ProbeResult{"endpoint", true, "The endpoint reaches every database (no pooler that knows only some of them)."})
 	}
 	return out
 }
@@ -359,7 +407,13 @@ func (o *Orchestrator) TestMigrationConnection(ctx context.Context, id, kind str
 	if err != nil {
 		return nil, err
 	}
-	return TestConnection(ctx, c, kind), nil
+	var names []string
+	if dbs, err := o.ListDatabases(ctx, m.ID); err == nil {
+		for _, d := range included(dbs) {
+			names = append(names, map[bool]string{true: d.TargetName, false: d.SourceName}[kind == "target"])
+		}
+	}
+	return TestConnection(ctx, c, kind, names...), nil
 }
 
 // Discover lists source databases and stores the selection candidates.
@@ -625,7 +679,40 @@ func (o *Orchestrator) dbSpec(ctx context.Context, m Migration, d Database) (eng
 	if o.testHooks.ExtraEngineArgs != nil {
 		spec.ExtraArgs = o.testHooks.ExtraEngineArgs(d.SourceName)
 	}
+	spec.ClientBinDir = o.clientBinDir(ctx, src.WithDB(d.SourceName))
+	// D121: grants a platform changed on extension objects are left out of
+	// the restore and applied after the copy, where the target allows.
+	if c, err := pg.Connect(ctx, src.WithDB(d.SourceName), 30*time.Second); err == nil {
+		if acls, err := pgpack.ExtensionACLsOf(ctx, c); err == nil {
+			for _, n := range acls.SkipNames {
+				spec.SkipItems = append(spec.SkipItems, "name "+n)
+			}
+		} else {
+			o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "reading the grants on extension objects: %v", err)
+		}
+		c.Close(ctx)
+	}
 	return spec, nil
+}
+
+// clientBinDir is the configured pg_bin_dir, else the client tools of the
+// source's own major version (D120). Empty when neither can be found: the
+// engine then uses the PATH, and preflight has already said so.
+func (o *Orchestrator) clientBinDir(ctx context.Context, src pg.Conn) string {
+	if o.cfg.Engine.PgBinDir != "" {
+		return o.cfg.Engine.PgBinDir
+	}
+	c, err := pg.Connect(ctx, src, 30*time.Second)
+	if err != nil {
+		return ""
+	}
+	defer c.Close(ctx)
+	var ver int
+	if pg.QueryRow(ctx, c, `SELECT current_setting('server_version_num')::int`).Scan(&ver) != nil {
+		return ""
+	}
+	dir, _, _ := pgpack.ClientDirFor(ver / 10000)
+	return dir
 }
 
 func (o *Orchestrator) mustIncluded(ctx context.Context, migID string) []Database {
@@ -707,6 +794,48 @@ func (o *Orchestrator) launch(ctx context.Context, m Migration, d Database) erro
 			map[string]any{"extension": x.Name, "schema": x.Schema})
 	}
 	spec.ExcludeSchemas = exts.ExcludeSchemas
+	// D122: the database's object selection, resolved against the source
+	// as it is now (objects created since it was chosen follow the rule).
+	if d.Selection.Mode != pgpack.SelectAll || len(d.Selection.Objects) > 0 {
+		sel, err := o.resolveSelection(ctx, src, d, exts.ExcludeSchemas)
+		if err != nil {
+			done("failed: " + err.Error())
+			return o.dbFailed(ctx, m, d, engine.FailTransient, "resolving the object selection: "+err.Error())
+		}
+		if len(sel.Problems) > 0 {
+			done("failed: object selection")
+			return o.dbFailed(ctx, m, d, engine.FailPermanent, "The object selection for "+d.SourceName+" cannot be migrated as chosen: "+strings.Join(sel.Problems, "; ")+
+				". Upwell did not start the engine. Change the selection, then restart it from zero.")
+		}
+		if ver, verr := o.eng.Version(ctx); sel.FiltersINI != "" && (verr != nil || !pgpack.EngineFiltersChanges(ver)) {
+			done("failed: engine build")
+			return o.dbFailed(ctx, m, d, engine.FailPermanent, "The object selection for "+d.SourceName+" leaves tables out, and pgcopydb "+ver+" would still apply their changes on the target. Run install.sh again to build pgcopydb "+pgpack.EngineBuildRequired+", then restart it from zero.")
+		}
+		spec.Filters = sel.FiltersINI
+		spec.SkipItems = append(spec.SkipItems, sel.SkipItems...)
+		o.Event(ctx, m.ID, d.SourceName, "selection", "info", fmt.Sprintf("%s: %d objects left out of the migration by its object selection", d.SourceName, len(sel.Skipped)),
+			map[string]any{"skipped": sel.Skipped, "mode": d.Selection.Mode})
+	}
+	// D146: an extension's configuration tables (pg_cron's cron.job and its
+	// run history) change on the source while the migration runs. They are
+	// not the customer's tables and belong on the target to the user who
+	// created the extension, so applying their changes failed the database
+	// ("permission denied for table job_run_details"). The engine leaves
+	// their changes out through its filters.
+	if !spec.Offline {
+		if ver, verr := o.eng.Version(ctx); verr == nil && pgpack.EngineFiltersChanges(ver) {
+			xt, err := extensionConfigTables(ctx, src.WithDB(d.SourceName))
+			if err != nil {
+				done("failed: " + err.Error())
+				return o.dbFailed(ctx, m, d, engine.FailTransient, "listing the extensions' configuration tables: "+err.Error())
+			}
+			if f := pgpack.ExcludeTables(spec.Filters, xt); f != spec.Filters {
+				spec.Filters = f
+				o.Event(ctx, m.ID, d.SourceName, "selection", "info", fmt.Sprintf("%s: changes to the extensions' own tables are not applied on the target: %s", d.SourceName, strings.Join(xt, ", ")),
+					map[string]any{"tables": xt})
+			}
+		}
+	}
 	// D88: the clusters' addresses may have changed since preflight.
 	if _, _, err := o.SyncFirewall(ctx); err != nil {
 		o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "cluster firewall list: %v", err)
@@ -737,8 +866,15 @@ func (o *Orchestrator) launch(ctx context.Context, m Migration, d Database) erro
 					// never has them.
 					why = " Upwell created this database from template0, because the source's encoding or locale differs from the target's template1, so the grants run in template1 did not reach it; preflight checked the maintenance database, where they exist."
 				}
+				// D142: the grant itself, for this database, not a pointer to
+				// preflight's evidence.
+				grant := pgpack.OriginGrantSQL(dst.User)
+				if ap.SetSRR != nil && !*ap.SetSRR {
+					grant += " GRANT SET ON PARAMETER session_replication_role TO " + pg.QuoteIdent(dst.User) + ";"
+				}
 				return o.dbFailed(ctx, m, d, engine.FailPermanent, "On target database "+d.TargetName+" the user cannot "+strings.Join(ap.Missing, " or ")+
-					". pgcopydb would apply no changes and still report success (finding F2), so Upwell will not start it."+why+" Run the grant script in that database (it is in the target_apply_privileges evidence) and restart it from zero.")
+					". pgcopydb would apply no changes and still report success (finding F2), so Upwell will not start it."+why+" Have the platform run, as a superuser, in database "+d.TargetName+": "+grant+
+					" Then restart it from zero: the reset keeps a database that has its own grants (D142).")
 			}
 		}
 		// D84: the engine may have been swapped since preflight.
@@ -816,9 +952,12 @@ func (o *Orchestrator) launch(ctx context.Context, m Migration, d Database) erro
 			c.Close(ctx)
 		}
 	}
-	os.RemoveAll(spec.RunDir)
-	o.forgetRunLog(m.ID, d.SourceName, filepath.Join(spec.RunDir, "engine.log"))
-	o.forgetRunLog(m.ID, d.SourceName, o.runLog(d))
+	// D141: a fresh start begins from an empty run directory, whatever an
+	// earlier attempt or reset left (or could not remove).
+	if err := o.clearRunState(ctx, m, d); err != nil {
+		done("failed: " + err.Error())
+		return o.dbFailed(ctx, m, d, engine.FailPermanent, "Upwell did not start the engine, because the previous attempt's files could not be cleared: "+err.Error()+". Remove that directory on the droplet, then restart it from zero.")
+	}
 	plan, err := o.eng.Plan(spec, false)
 	if err != nil {
 		done("failed: " + err.Error())
@@ -832,6 +971,36 @@ func (o *Orchestrator) launch(ctx context.Context, m Migration, d Database) erro
 	o.Event(ctx, m.ID, d.SourceName, "db_state", "info", "Base copy started for "+d.SourceName, map[string]any{"unit": plan.Unit})
 	done("started " + plan.Unit)
 	return nil
+}
+
+// clearRunState removes everything a database's earlier attempts left on the
+// runner (D141, Anco failure 19): the whole run directory (pgcopydb's work
+// directory with its change files, catalogs and sentinel, the password,
+// environment, filter and log files), the runner's own unit state (pid and
+// exit files), the log reader's position (D119) and what was measured in
+// memory. It refuses while the unit still runs, and checks that the run
+// directory is gone: a fresh start never runs beside the previous one's data.
+func (o *Orchestrator) clearRunState(ctx context.Context, m Migration, d Database) error {
+	if st, err := o.run.Status(ctx, d.Instance); err != nil {
+		return fmt.Errorf("could not confirm that unit %s is stopped: %w", o.run.UnitName(d.Instance), err)
+	} else if st.Active {
+		return fmt.Errorf("unit %s is still running", o.run.UnitName(d.Instance))
+	}
+	run := filepath.Join(o.cfg.RunsDir(), d.Instance)
+	rmErr := os.RemoveAll(run)
+	_ = o.run.Forget(ctx, d.Instance)
+	o.forgetRunLog(m.ID, d.SourceName, filepath.Join(run, "engine.log"))
+	o.metrics.forgetDB(m.ID, d)
+	o.alerts.forgetDB(d.ID)
+	if _, err := os.Lstat(run); os.IsNotExist(err) {
+		return nil
+	} else if rmErr == nil {
+		rmErr = errors.New("it still exists")
+		if err != nil {
+			rmErr = err
+		}
+	}
+	return fmt.Errorf("removing %s: %w", run, rmErr)
 }
 
 func trimErr(err error) string {
@@ -877,6 +1046,9 @@ func (o *Orchestrator) startAttempt(ctx context.Context, m Migration, d Database
 	// and the default replica identity, on the target.
 	if d.BaseCopyDone {
 		o.tidyTarget(ctx, m, d, spec)
+	}
+	if o.testHooks.BeforeEngineStart != nil && !plan.Resume {
+		o.testHooks.BeforeEngineStart(d, plan.RunDir)
 	}
 	if err := os.MkdirAll(plan.RunDir, 0o750); err != nil {
 		return err
@@ -1108,6 +1280,74 @@ func (o *Orchestrator) ResumeDatabase(ctx context.Context, a audit.Actor, id, db
 	return o.GetDatabase(ctx, m.ID, d.ID)
 }
 
+// ExcludeDatabase takes one database out of a migration at any point before
+// its verdict (D143, R6.1, Anco failure 15): its engine stops, its slot,
+// publication and origin are dropped, its runner-side state is removed, and
+// the target database is left as it is. Excluded, it is no longer included,
+// so the readiness gate, the cutover, verification, alerts, clean up and the
+// report go on with the others. The operator types the name.
+func (o *Orchestrator) ExcludeDatabase(ctx context.Context, a audit.Actor, id, db, confirm string) (Database, error) {
+	unlock := o.lock(id)
+	defer unlock()
+	m, err := o.GetMigration(ctx, id)
+	if err != nil {
+		return Database{}, err
+	}
+	d, err := o.GetDatabase(ctx, m.ID, db)
+	if err != nil {
+		return d, err
+	}
+	switch {
+	case confirm != d.SourceName:
+		return d, uerr("confirm", "Type the database name to confirm excluding it from this migration.", "")
+	case !d.Include:
+		return d, uerr("excluded", d.SourceName+" is not part of this migration.", "")
+	case m.Flags.CleanedUp || m.Flags.CleanupRunning:
+		return d, uerr("cleaned", "The migration is cleaned up or being cleaned up.", "")
+	case m.Flags.Verdict == "GO":
+		return d, uerr("completed", "The migration has its GO verdict; its databases are migrated.", "")
+	case m.Flags.Cutover != nil && m.Flags.Cutover.EndedAt == 0:
+		return d, uerr("cutover_running", "A cutover is in progress.", "Abort the cutover first, then exclude the database.")
+	}
+	if _, frozen := m.Flags.Freeze.dbPrior(d.SourceName); frozen {
+		return d, uerr("frozen", "The source database "+d.SourceName+" is under the write freeze.", "Undo the write freeze from the cutover console first.")
+	}
+	done := o.intent(ctx, "", "exclude", d.ID, map[string]any{"database": d.SourceName})
+	var did []string
+	if m.Flags.Started {
+		spec, err := o.dbSpec(ctx, m, d)
+		if err != nil {
+			done("failed: " + err.Error())
+			return d, err
+		}
+		// The engine's cleanup stops the unit first; the target database
+		// keeps everything copied so far (only the origin, a cluster-wide
+		// catalog, is dropped there).
+		if did, err = o.eng.Cleanup(ctx, spec, engine.CleanupOptions{DropHeartbeat: true, RemoveWorkDir: true, KeepTarget: true}); err != nil {
+			done("failed: " + err.Error())
+			return d, fmt.Errorf("excluding %s: %w", d.SourceName, err)
+		}
+		o.endAttempt(ctx, d, nil, "excluded by "+a.Username)
+		if err := o.clearRunState(ctx, m, d); err != nil {
+			done("failed: " + err.Error())
+			return d, fmt.Errorf("excluding %s: %w", d.SourceName, err)
+		}
+	}
+	// Back to a database that is not included, as if never selected (not a
+	// skip reason, which would forbid including it again after Run again).
+	why := "Excluded from this migration by " + a.Username
+	o.setDB(ctx, d.ID, map[string]any{"include": 0, "state": DPending, "base_copy_done": 0, "last_error": why + "; its target database was left as it is.", "error_class": nil, "next_retry_at": nil, "retry_count": 0,
+		"hb_before_lsn": nil, "hb_token": nil, "endpos": nil, "origin_lsn": nil, "verdict": nil, "in_sync_since": nil, "replay_lsn": nil, "write_lsn": nil, "drained": 0, "auto_restarts": 0, "writes_baseline": nil, "backlog_bytes": nil})
+	// Its alerts end with it: the alerts evaluate included databases only.
+	o.st.DB.ExecContext(ctx, `UPDATE alerts SET state='resolved', resolved_at=? WHERE migration_id=? AND scope=? AND state<>'resolved'`, store.Now(), m.ID, d.SourceName)
+	done("excluded")
+	o.audit.Append(ctx, a, "database.exclude", m.ID, map[string]any{"database": d.SourceName, "state": d.State, "include": true}, map[string]any{"include": false, "cleanup": did})
+	o.Event(ctx, m.ID, d.SourceName, "excluded", "warning", fmt.Sprintf("%s: %s. Its engine, replication slot, publication and origin were removed (%s); target database %s was left as it is.", d.SourceName, why, strings.Join(did, "; "), d.TargetName), map[string]any{"cleanup": did})
+	o.refreshState(ctx, m.ID)
+	go o.Tick(context.Background())
+	return o.GetDatabase(ctx, m.ID, d.ID)
+}
+
 // RestartDatabase restarts one database from zero: stop, drop the slot,
 // publication and origin, reset the target database, wipe the work
 // directory, and start a fresh attempt. The operator types the name.
@@ -1142,7 +1382,11 @@ func (o *Orchestrator) RestartDatabase(ctx context.Context, a audit.Actor, id, d
 		return d, err
 	}
 	o.endAttempt(ctx, d, nil, "restart from zero by "+a.Username)
-	if err := resetTargetDB(ctx, spec); err != nil {
+	if err := o.clearRunState(ctx, m, d); err != nil {
+		done("failed: " + err.Error())
+		return d, err
+	}
+	if err := resetTargetDB(ctx, spec, d.Selection); err != nil {
 		done("failed: " + err.Error())
 		return d, err
 	}
@@ -1163,13 +1407,30 @@ func (o *Orchestrator) RestartDatabase(ctx context.Context, a audit.Actor, id, d
 }
 
 // resetTargetDB drops the migrated objects: the whole database when it holds
-// only what came from the source, else only the source's relations.
-func resetTargetDB(ctx context.Context, spec engine.DatabaseSpec) error {
+// only what came from the source and no grants of its own that the migration
+// user could not give back (D142), else only the source's relations.
+// A relation the object selection leaves out is not the migration's: the
+// target's own table of that name is kept, and keeps the database (D122).
+func resetTargetDB(ctx context.Context, spec engine.DatabaseSpec, sel pgpack.Selection) error {
 	src, err := pg.Connect(ctx, spec.SourceConn.WithDB(spec.Source), time.Minute)
 	if err != nil {
 		return err
 	}
 	srcRels, err := pgpack.MigratedRelations(ctx, src, false)
+	if err == nil && (sel.Mode != pgpack.SelectAll || len(sel.Objects) > 0) {
+		var res pgpack.Resolved
+		if res, err = pgpack.ResolveSelection(ctx, src, sel, nil); err == nil {
+			kept := srcRels[:0]
+			for _, r := range srcRels {
+				if res.Scope.Keeps(r) {
+					kept = append(kept, r)
+				}
+			}
+			srcRels = kept
+		} else {
+			err = fmt.Errorf("resolving the object selection, so nothing was dropped: %w", err)
+		}
+	}
 	src.Close(ctx)
 	if err != nil {
 		return fmt.Errorf("listing the source's relations: %w", err)
@@ -1211,7 +1472,18 @@ func resetTargetDB(ctx context.Context, spec engine.DatabaseSpec) error {
 			onlyOurs = false
 		}
 	}
-	if !onlyOurs {
+	// D142 (Anco failure 16): the database's own grants on pg_catalog
+	// functions (the platform's on the replication origin functions) would
+	// go with it, and a new database has only what its template has. Keep
+	// the database and drop what came from the source; the next launch's
+	// restore drops and recreates the rest of the source's objects
+	// (--drop-if-exists).
+	lost, err := pgpack.GrantsLostWithDatabase(ctx, dst)
+	if err != nil {
+		dst.Close(ctx)
+		return fmt.Errorf("reading the target database's own grants: %w", err)
+	}
+	if !onlyOurs || len(lost) > 0 {
 		cmd := map[string]string{"r": "TABLE", "p": "TABLE", "f": "FOREIGN TABLE", "v": "VIEW", "m": "MATERIALIZED VIEW", "S": "SEQUENCE"}
 		for _, kr := range dstRels {
 			k, r, _ := strings.Cut(kr, " ")
@@ -1453,6 +1725,9 @@ func (o *Orchestrator) Cleanup(ctx context.Context, a audit.Actor, id, key, conf
 				continue
 			}
 			did, err := o.eng.Cleanup(bg, spec, engine.CleanupOptions{DropHeartbeat: true, RemoveWorkDir: true})
+			if err == nil {
+				err = o.clearRunState(bg, m, d) // D141
+			}
 			if err != nil {
 				op.StepEnd("db:"+d.SourceName, "failed", err.Error())
 				failed = append(failed, d.SourceName)
@@ -1483,6 +1758,7 @@ func (o *Orchestrator) Cleanup(ctx context.Context, a audit.Actor, id, key, conf
 				os.Remove(filepath.Join(o.cfg.DataDir, "ca", cid+".pem"))
 			}
 		}
+		os.RemoveAll(filepath.Join(o.cfg.RunsDir(), m.ShortID+"-roles")) // D141
 		op.StepEnd("credentials", "done", "")
 		o.updateFlags(bg, m.ID, func(f *Flags) { f.CleanupRunning = false; f.CleanedUp = true; f.Paused = false })
 		o.Event(bg, m.ID, "", "cleaned_up", "info", "Cleanup finished: slots, publications, origins, heartbeat tables and credentials removed", nil)

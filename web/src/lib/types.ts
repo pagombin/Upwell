@@ -28,6 +28,7 @@ export interface Database {
   last_error?: string; error_class?: string; in_sync_since?: number; backlog_bytes?: number; replay_lsn?: string; write_lsn?: string;
   hb_before_lsn?: string; hb_token?: string; endpos?: string; origin_lsn?: string; verdict?: string; retry_count: number; next_retry_at?: number;
   base_copy_done: boolean; created_at: number; updated_at: number;
+  selection?: Selection;
 }
 export interface Connection { id: string; kind: string; host: string; port: number; user: string; dbname: string; sslmode: string; ca_cert?: string; has_password: boolean; storage_gb?: number }
 export interface Permission { customer: string; account_id: string; ticket: string; granted_by: string; granted_at: string; scope: string; notes?: string; locked_at?: number }
@@ -67,3 +68,9 @@ export interface RunSummary {
   critical_events: number; warning_events: number; databases: RunDB[];
 }
 export interface Run { id: string; migration_id: string; number: number; outcome: string; started_at: number; ended_at: number; summary: RunSummary; has_report: boolean }
+// D122: which of a database's objects a migration carries.
+export interface ObjRef { kind: string; schema: string; name: string; args?: string; table?: string }
+export interface Selection { mode: "" | "exclude" | "only"; objects?: ObjRef[] }
+export interface InventoryItem extends ObjRef { owner: string; size_bytes?: number; rows?: number }
+export interface SkippedObject { kind: string; name: string; reason: string }
+export interface SelectionPreview { selection: Selection; skipped: SkippedObject[]; problems: string[] }

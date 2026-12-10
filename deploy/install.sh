@@ -18,7 +18,7 @@ PGCOPYDB_TAG="v0.18"
 # The v0.18 tag plus deploy/pgcopydb/*.patch (D84: without them pgcopydb
 # loses transactions that overlap another one). Upwell refuses online
 # migrations with an engine that does not report this build.
-PGCOPYDB_BUILD="0.18+upwell.12"
+PGCOPYDB_BUILD="0.18+upwell.14"
 GO_VERSION="1.24.4"
 PORT_DEFAULT=443
 
@@ -154,17 +154,25 @@ else
   say "os packages" "installed ${missing[*]}"; CHANGED=1
 fi
 
-# ---------- PostgreSQL clients (newest major from PGDG)
+# ---------- PostgreSQL clients (every supported major, side by side)
 
+# The engine runs the client tools of each source's own major version (D120):
+# a newer pg_dump/pg_restore writes settings an older target refuses (17's
+# transaction_timeout failed every restore into a version 16 target). PGDG
+# installs them side by side in /usr/lib/postgresql/N/bin; the newest also
+# serves Upwell's own commands through /usr/bin.
 PG_CLIENT_MIN=17
+PG_CLIENTS=(18 17 16 15 14)
 # has_candidate: apt can install package $1. Not "apt-cache policy | grep -q":
 # under pipefail, grep -q exits at its match and apt-cache, still writing the
 # version table, dies of SIGPIPE, so the check failed with the package there.
 has_candidate() { local out; out=$(apt-cache policy "$1" 2>/dev/null) || return 1; [[ $out =~ Candidate:\ [0-9] ]]; }
-client_major() { for v in 18 17 16 15 14; do dpkg-query -W -f='${Status}' "postgresql-client-$v" 2>/dev/null | grep -q "install ok installed" && { echo "$v"; return; }; done; }
-have=$(client_major || true)
-if [[ -n $have && $have -ge $PG_CLIENT_MIN ]]; then say "postgresql client" "unchanged ($have)"
-elif check; then would "postgresql client" "add the PGDG repository and install the newest client (found ${have:-none}, need $PG_CLIENT_MIN or newer)"
+client_installed() { [[ $(dpkg-query -W -f='${Status}' "postgresql-client-$1" 2>/dev/null) == "install ok installed" ]]; }
+client_major() { for v in "${PG_CLIENTS[@]}"; do client_installed "$v" && { echo "$v"; return; }; done; }
+missing_clients=()
+for v in "${PG_CLIENTS[@]}"; do client_installed "$v" || missing_clients+=("$v"); done
+if [[ ${#missing_clients[@]} -eq 0 ]]; then say "postgresql clients" "unchanged (${PG_CLIENTS[*]})"
+elif check; then would "postgresql clients" "add the PGDG repository if needed and install clients ${missing_clients[*]}"
 else
   if ! has_candidate "postgresql-client-$PG_CLIENT_MIN"; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-common >>"$LOGFILE" 2>&1 || fail "installing postgresql-common failed"
@@ -173,15 +181,19 @@ else
     # repository had been added.
     /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y </dev/null >>"$LOGFILE" 2>&1 || fail "could not add the PGDG apt repository"
   fi
-  old=$have; have=""
-  for v in 18 17; do
+  added=(); unavailable=()
+  for v in "${missing_clients[@]}"; do
     if has_candidate "postgresql-client-$v"; then
       DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "postgresql-client-$v" >>"$LOGFILE" 2>&1 || fail "installing postgresql-client-$v failed"
-      have=$v; break
+      added+=("$v")
+    else
+      unavailable+=("$v")
     fi
   done
-  [[ -n $have ]] || fail "no PostgreSQL client $PG_CLIENT_MIN or newer is available (found ${old:-none}); apt-cache policy postgresql-client-18 shows what apt sees"
-  say "postgresql client" "installed $have${old:+ (was $old)}"; CHANGED=1
+  newest=""
+  for v in "${PG_CLIENTS[@]}"; do client_installed "$v" && { newest=$v; break; }; done
+  [[ -n $newest && $newest -ge $PG_CLIENT_MIN ]] || fail "no PostgreSQL client $PG_CLIENT_MIN or newer is available; apt-cache policy postgresql-client-18 shows what apt sees"
+  say "postgresql clients" "installed ${added[*]:-none}${unavailable[*]:+ (not available from apt: ${unavailable[*]}; preflight blocks sources of those versions)}"; CHANGED=1
 fi
 
 # ---------- pgcopydb (pinned)

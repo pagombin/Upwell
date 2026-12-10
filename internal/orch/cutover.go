@@ -446,6 +446,21 @@ func (o *Orchestrator) cutoverWorker(ctx context.Context, m Migration, dbs []Dat
 				changing = append(changing, fmt.Sprintf("%s (%d open write transaction(s), prepared ones included: %s)", d.SourceName, len(act.OpenWriters), strings.Join(limitStrings(act.OpenWriters, 3), "; ")))
 			}
 		}
+		// D148: pg_cron writes on a schedule, which the short sample above
+		// can fall between (a job every minute, or every 10 s against a
+		// shorter sample). An active job in a migrated database is a writer,
+		// unless the write freeze makes its sessions read-only.
+		var names []string
+		for _, d := range dbs {
+			names = append(names, d.SourceName)
+		}
+		if p.WriteFreeze {
+			// Each job runs in a new session, which the freeze makes read-only.
+		} else if jobs, err := pgpack.ActiveCronJobs(bg, src, names); err != nil {
+			op.LogDB("warn", "", "could not list the source's pg_cron jobs: %v", err)
+		} else if len(jobs) > 0 {
+			changing = append(changing, fmt.Sprintf("pg_cron jobs active on the source, which write on a schedule: %s (pause them before the cutover: SELECT cron.alter_job(jobid, active := false) FROM cron.job, which pg_cron lets only the superuser run unless it was granted, or cron.unschedule after saving their definitions from cron.job)", strings.Join(limitStrings(jobs, 5), "; ")))
+		}
 		override := false
 		if len(changing) > 0 {
 			if role != "admin" || p.OverrideConfirm != m.Name {
@@ -829,7 +844,7 @@ func (o *Orchestrator) verifyPhase(ctx context.Context, m Migration, op *Operati
 	total := 0
 	var seqErrs []string
 	for _, d := range inc {
-		n, err := pgpack.SyncSequences(ctx, src.WithDB(d.SourceName), dst.WithDB(d.TargetName))
+		n, err := pgpack.SyncSequences(ctx, src.WithDB(d.SourceName), dst.WithDB(d.TargetName), o.scopeOf(ctx, m, src, d))
 		if err != nil {
 			op.LogDB("error", d.SourceName, "sequence sync failed: %v", err)
 			seqErrs = append(seqErrs, fmt.Sprintf("%s: %v", d.SourceName, err))
@@ -873,7 +888,7 @@ func (o *Orchestrator) verifyPhase(ctx context.Context, m Migration, op *Operati
 		res, err := pgpack.Verify(ctx, pgpack.VerifyInput{Source: src.WithDB(d.SourceName), Target: dst.WithDB(d.TargetName), TargetMaint: dst, Origin: d.OriginName,
 			HeartbeatRequired: hbOn, Offline: offline, HeartbeatToken: cur.HBToken, HBBeforeLSN: cur.HBBeforeLSN, OriginLSN: cur.OriginLSN,
 			ExactCountMaxBytes: int64(v.Int("exact_count_max_mb")) << 20, ChecksumBudget: time.Duration(v.Int("verify_checksum_budget_seconds")) * time.Second, Database: d.SourceName,
-			FullLarge: full, ChunkBytes: int64(v.Int("verify_chunk_mb")) << 20, Workers: v.Int("verify_workers"), Tracker: chunkTracker{o: o, key: runKey},
+			FullLarge: full, ChunkBytes: int64(v.Int("verify_chunk_mb")) << 20, Workers: v.Int("verify_workers"), Tracker: chunkTracker{o: o, key: runKey}, Scope: o.scopeOf(ctx, m, src, d),
 			ChunkProgress: func(done, total int, table string) {
 				op.StepDetail("verify", fmt.Sprintf("verifying %s: %s, key range %d of %d", d.SourceName, table, done, total), (float64(dbi)+float64(done)/float64(max(total, 1)))/float64(max(ndb, 1)))
 			}})

@@ -733,3 +733,197 @@ Tests:
 - `TestFreshStartReadsTheNewLogFromTheStart` (unit): a log rewritten in place, larger than the old position, with errors at the top. Before: no error read. After: the root cause names the failed GRANT.
 - `TestExtensionInPgCatalog`: pg_trgm installed in pg_catalog on the source. Before: the customer's error. After: created.
 
+## D120. The engine uses the source's own PostgreSQL client version
+The installer put the newest PostgreSQL client (18) first on the PATH, and the engine took psql, pg_dump and pg_restore from there. Clients 17 and later write `SET transaction_timeout` into the schema restore, which a PostgreSQL 16 target refuses, so every migration into a version 16 target failed before copying anything. Reinstalling put client 18 back each time (bundle mvj4bs-20261209: "unrecognized configuration parameter transaction_timeout").
+
+The installer now installs every supported client version, 14 to 18, side by side (PGDG puts each in /usr/lib/postgresql/N/bin). A version apt cannot offer is reported, not fatal. At each launch Upwell points the engine at the client of the source's own major version (`PG_CONFIG` and the PATH in the engine's environment), else the oldest newer one installed. A dump made by the source's own version restores into a target of that version or newer, which preflight already requires. A configured `pg_bin_dir` still wins, and the engine now honours it as well (before, only preflight read it). Preflight's `client_version` check looks at that same client: it blocks when none is installed, or when the nearest one is newer than the target.
+
+Tests:
+- `TestClientDirFor` (unit): exact version, nearest newer, incomplete directories skipped, none.
+- `TestEngineUsesSourceClientVersion`: with a version 16 source, the engine ran /usr/bin/pg_dump before and /usr/lib/postgresql/16/bin/pg_dump after.
+- `install.sh --check` on Ubuntu 24.04 with only client 16 plans the missing 18, 17, 15 and 14.
+
+Not reproduced here: the transaction_timeout failure itself. It needs client 18 installed beside a version 16 target, and the development container's package lists could not be refreshed.
+
+## D121. Grants a platform set on extension objects no longer fail the schema restore
+Bundle mvj4bs-20261209: with a dedicated target user, the schema restore failed on `GRANT ALL ON FUNCTION public.pg_buffercache_pages() TO doadmin_group WITH GRANT OPTION`. DigitalOcean installs pg_buffercache and pg_stat_statements as a superuser and grants their objects to its own group. pg_dump writes an ACL entry for an extension's object whenever its grants differ from what the extension installed (pg_init_privs). On the target, the extension's objects belong to the platform's superuser, so a migration user who is not that superuser may not grant on them, and pg_restore stopped the whole copy.
+
+Upwell now reads those grants from the source at each launch (`pgpack.ExtensionACLsOf`: extension members whose ACL differs from pg_init_privs). It hands their restore-list names to the engine, which leaves them out (patch 0015, `PGCOPYDB_SKIP_ITEMS_FILE`, every entry logged). When the base copy finishes, Upwell runs the same GRANT statements on the target as the migration user. Those the target refuses are listed in one warning event, with the SQL for the platform to run if the applications need them. As the target's admin the grants apply, and the result is the same as before.
+
+The skip file also serves the object selection planned next (D122).
+
+Tests:
+- `TestCompatProviderExtensionsDedicatedUsers`, the customer's setup: pg_buffercache and pg_stat_statements installed the platform's way (spikes/env/provider-extensions.sh marks them trusted, so their objects belong to the bootstrap superuser), DigitalOcean's grants WITH GRANT OPTION, pgcrypto, citext, hstore and uuid-ossp in real columns, dedicated users on both sides (source LOGIN REPLICATION with pg_read_all_data; target LOGIN CREATEDB CREATEROLE with the grant script), streaming writes and a cutover. upwell.12: the base copy failed with the customer's error. upwell.13: GO, data identical.
+- The harness reads each side as the migration's own users when they are set: with a dedicated target user the target's tables belong to that user (the restore runs --no-owner).
+
+
+## D122. Choose which objects of a database to migrate
+A migration carried every object of each database it included. Customers need to leave some out (an archive schema, a table the target already has, a function the target platform refuses) or migrate only some tables. Each database now has an object selection, set before the start (wizard, Databases step, "Objects" column; `PUT /api/v1/migrations/{id}/databases/{db}/selection`):
+
+- **Everything** (the default).
+- **Everything except** the ticked schemas, tables, views, materialized views, functions, procedures and triggers.
+- **Only** the ticked tables and schemas. Other kinds follow their tables.
+
+The selection is stored by name and resolved against the source's catalog at every launch, at verification and at a restart from zero, so an object created on the source later follows the same rule (`pgpack.ResolveSelection`). Resolving follows dependencies:
+- An object that needs something left out goes with it, and says why: a view or materialized view on a table left out, a trigger whose function is left out, a foreign key to a table left out, a partition's clone of a trigger or foreign key, a table's sequences.
+- An object that stays but cannot work without something left out is a **problem**: for example a column default or check constraint calling a function left out. A problem blocks preflight (`object_selection`, hard) and the launch, naming the object and what to keep.
+
+What the engine gets:
+- pgcopydb's filters file (`[exclude-schema]`, `[exclude-table]`, or `[include-only-table]`). Names are written unquoted: pgcopydb 0.18 keeps the closing quote of a quoted table name (`filtering.c`, `rellen` is one too long) and builds SQL array literals from the names without escaping them (the first run failed with `malformed array literal: "{skip",mine"}"`). Names those steps cannot carry (a dot in a schema name; a double quote, comma, brace, backslash, `=`, `;`, `#`, bracket, or a leading or trailing space) are problems, with the fix: rename, or leave out the whole schema.
+- The restore entries of the views, functions, procedures, triggers and constraints left out, through the skip list of patch 0015 (by OID, plus their ACL and COMMENT entries and a materialized view's data). A resume keeps the launch's filters and adds to its skip list, never shrinks it.
+- With `test_decoding`, the change stream used to ignore the filters: a left-out table's changes were applied on the target, failing the apply or, worse, changing the target's own table of that name. Patch 0016 (engine `0.18+upwell.14`) drops changes to filtered tables as they are decoded, and removes them from a TRUNCATE, which may name several tables (CASCADE included). `pgoutput` already filtered through its publication. A selection that leaves tables out therefore needs build upwell.14: preflight's `object_selection` check and the launch refuse an older engine, whatever the plugin (`auto` may choose test_decoding).
+
+Everything after the copy follows the selection: preflight's table checks and its target-conflict check (a target table named like a left-out one is the target's own, listed as "exists only on the target"); verification's table, column, index, constraint, trigger, view, function, partition, enum, replica identity, sequence and materialized view comparisons; schema drift while streaming; the sequence sync; the replica identity copy; and the restart-from-zero cleanup. A comparison whose selection cannot be resolved compares everything, so a left-out table shows as missing, never as verified.
+
+**Data-loss bug fixed on the way (found by the end-to-end test):** a restart from zero drops the target database when every relation in it has a source relation of the same name. With a left-out table that the target already had, the target's own table counted as "from the source", and the restart dropped the whole target database. The cleanup now counts only what the selection carries; the target's own table is kept, and so is the database. Before: `database "it_sel_e2e_1625" does not exist` right after the restart. After: the target's 7 rows are intact after the restart, the second base copy and the cutover.
+
+Tests:
+- `TestResolveSelection`: exclude and only modes; a view, a materialized view (and its data entry), a trigger, a foreign key and an owned sequence follow what they depend on; a default calling a left-out function is a problem; a procedure named with or without `IN`; a mixed-case table name; a name the filter file cannot carry is a problem unless its schema is left out; an unknown object is a problem.
+- `TestPreflightFollowsSelection`: a table without a replica identity blocks preflight until the selection leaves it out; a selection with a problem is a hard `object_selection` blocker; the selection is stored and returned with the database; the objects inventory lists schemas, tables and functions.
+- `TestSelectionEndToEnd` (pgoutput and test_decoding): the target already has its own `public.mine`; the selection leaves out `public.mine`, `app.skip` and the trigger function `app.trgf`. The view on `app.skip` and the trigger go with them. Changes to every table, then `TRUNCATE public.mine, app.keep2`: the target's own `public.mine` is untouched after the copy, the streaming, a restart from zero, the second copy and the cutover; verification says GO; the migrated tables are identical.
+- `TestEngineFiltersChanges` (unit): only upwell.14 and later are accepted with a selection that leaves tables out.
+- `TestResumeKeepsSelection` (unit): a resume keeps the launch's filters file and skip list and passes both to the engine.
+
+## D123. Each object's status on the target
+The database page has an Objects list: every schema object of the source database, with extensions as single entries, and its status from the catalogs of both sides (`GET .../databases/{db}/objects/status`):
+- **Deployed:** on the target, with the target's row estimate for tables.
+- **Pending:** not on the target yet, while the copy has not finished.
+- **Failed:** missing on the target after the copy finished, or after it failed. When the engine's log has a failed restore statement naming the object, the row opens to show the statement and PostgreSQL's error.
+- **Skipped:** left out by the object selection, with the reason.
+
+The status never comes from the log alone: the log supplies only the statement and error of an object the catalogs show missing.
+
+Tests:
+- `TestRestoreErrorsNameTheObject` (unit): pg_restore's "could not execute query" and "Command was" lines are paired and matched to the object the statement names, and not to a table of the same name in another schema.
+- `TestSelectionEndToEnd` reads the list after the base copy: the left-out objects are Skipped with their reasons, the migrated ones Deployed.
+
+## D140. A base copy whose copy process died is failed from the processes, not only from the log
+Anco migration, failure 14 (R7.1): bluebarrydb's copy process ended two seconds in, the engine's receive process kept running, and the database showed Base copy for a long time. Upwell judged the base copy from the engine log only, and that log was not being read (D119), so nothing said the copy was gone.
+
+pgcopydb `clone --follow` forks the copy into a process titled `pgcopydb: clone`, then the streaming one, `pgcopydb: follow` (which forks `pgcopydb: follow receive` and the others). The copy enables the apply in the sentinel just before it exits. At each supervision tick during the base copy, Upwell now reads the titles of the unit's live processes (`runner.ProcTitles`, from /proc/PID/cmdline, over the cgroup's or process group's members). When a follow process runs, no clone process does, and the sentinel says the apply is not enabled, the copy died: the event says so, the unit is stopped, and the database goes to Restart required, as any failed base copy does (`engine.FailBaseCopy`, which also releases its slot). An error in the log is still handled first, by the log check (F10), with its root cause; this check covers the case where the log says nothing, and its message says so. The check is an optional engine interface (`engine.CopyWatcher`), so another engine without such a process layout is unaffected.
+
+A tick runs every sample interval (5 s by default), so the database leaves Base copy within one or two ticks of the copy process's death.
+
+Why the sentinel and not the process alone: after a clean copy the clone process exits too. It enables the apply first, so a missing clone with the apply enabled is a finished copy, and the existing path marks the base copy done.
+
+Tests:
+- `TestCopyProcessDiedSilently`: the engine's main process is frozen (SIGSTOP, so it cannot log the end), the clone process alone is killed (SIGKILL). Before: still Base copy after 30 s. After: Restart required in 13 s, naming the copy process; the unit stopped; Restart from zero reaches In sync.
+- `TestCopyProcessGone` (unit), `TestProcTitle` (unit).
+
+## D141. Restart from zero, Run again and Clean up leave nothing of the earlier run on the runner
+Anco migration, failure 19 (R6.2): restarting a database's migration picked up the previous run's data on the droplet. The resets removed pgcopydb's work directory and password file, but left the rest of the run directory (engine.log, engine.env, the filters and split files), the roles dump of the run, and Upwell's in-memory measurements of the database (the apply watchdog's origin and its "stalled since", the schema comparison, the base copy progress, heartbeat lag, the alerts' backlog windows). A fresh launch deleted the run directory again, but ignored an error doing so, so a directory it could not remove was reused as it was.
+
+One step now clears a database's runner-side state (`clearRunState`): it refuses while the unit still runs, removes the whole run directory (work directory, change files, pgcopydb's SQLite catalogs and sentinel, pid, password, environment, filter and log files), the runner's unit state (pid and exit files), the log reader's position (D119), and the in-memory measurements, then checks that the run directory is gone. Restart from zero, the automatic restart of a failed base copy, Run again and Clean up call it after the engine's own cleanup (slot, publication and origin), and every fresh launch calls it before the engine starts, failing the launch with the directory's name if it cannot clear it. Run again and Clean up also remove the run's roles dump.
+
+The source slot and publication and the target origin were already dropped by name by each of these; the test checks that too, at the moment each new engine starts.
+
+Tests:
+- `TestNothingLeftBehind`: after Restart from zero (paused, so nothing launches before the check), Run again, and Abort with Clean up, the database's run directory, the runner's pid and exit files and (for the whole run) the roles dump are gone, as are its slot, publication and origin; each new engine starts with no run directory and none of the three. Before: engine.env, engine.log and the roles dump were left after each of the three. After: nothing.
+
+## D142. A reset keeps a target database that has grants of its own; a launch without the grants gives the SQL for that database
+Anco migration, failure 16 (R6.2): the platform had granted the `pg_replication_origin_*` functions to the migration user inside each target database. Function grants live in each database's own catalog. Restart from zero found that the target database held only what came from the source, dropped it and created it again, and the new database did not have the grants, so the apply failed later. Telling the operator to run the grant script "and restart from zero" would only drop it again.
+
+Two designs were possible: recreate the database and then restore its grants, or keep it. Recreating cannot restore them: a migration user that is not a superuser cannot grant EXECUTE on functions a superuser owns, and Upwell cannot know every privilege the platform set there (database-level grants, settings, other functions). So the reset now keeps the database whenever that database's catalog grants any pg_catalog function to an ordinary role (`pgpack.GrantsLostWithDatabase`: an ACL entry whose grantee is neither PUBLIC, a predefined role, nor the function's owner) and the migration user is not a superuser. It then drops what came from the source, as it already did for a database holding the target's own objects: each relation that also exists on the source, and the `upwell` schema. The next launch restores with `--drop-if-exists`, which drops and recreates the rest of the source's objects (functions, types, schemas). The database is still dropped when the user is a superuser (who needs no grants) or nothing in it would be lost. This applies to Restart from zero, the automatic restart of a failed base copy, and Run again, which share `resetTargetDB`.
+
+The launch already re-checks the apply privileges inside the target database before the engine starts (F2, E7), so a database created without the grants (from template0, or on a platform whose template1 lacks them) still stops there. Its message now gives the grant for that database on one line, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_replication_origin_... TO user;` (and the SET on session_replication_role when that is missing too), instead of pointing at preflight's evidence, and says that a restart from zero keeps the database once it has them.
+
+Effect on the test clusters: their doadmin is not a superuser and every database gets the grants from template1, so Run again now keeps the target databases (`TestRerunInPlace` checks the tables are gone and the database stays).
+
+Tests:
+- `TestRestartKeepsOriginGrants`: a source database whose locale differs from the target's template1, a target database the platform created with the grants inside it, In sync, then Restart from zero. Before: the database was dropped, recreated from template0 without the grants, and the launch failed. After: the same database (same oid) reaches In sync again with every row.
+- `TestRecreatedDatabaseWithoutGrantsFailsFast`: a target database Upwell creates without the grants. Before: the message pointed at the evidence. After: it gives the GRANT statement for that database; no engine started.
+
+## D143. One database can be excluded from a running migration; Run again resets the others when one fails
+Anco migration, failure 15 (R6.1): one failed database blocked the cutover of the other three, it could not be taken out of the migration once it ran, and when a reset failed for one database the others were not reset either.
+
+R6.1 asks for a state machine, slot, origin and gates per database, with detach, abort and cutover per database. Each database already has its own slot, origin, engine unit and state; what tied them together was that every gate and step takes all the included databases. The smallest change that frees the others is to let a database leave the included set:
+
+- **Exclude from this migration** (`POST /api/v1/migrations/{id}/databases/{db}/exclude`, operator, the database name typed to confirm; a button on the database page). It stops the engine, drops the slot and publication on the source and the origin on the target (by name, through the engine's cleanup with the new `KeepTarget` option, which touches nothing inside the target database), drops the source's heartbeat schema, removes the runner-side state (D141), resolves the database's alerts, and returns it to a database that is not included: Pending, with "Excluded from this migration by <user>; its target database was left as it is" as its last message. It is audited (`database.exclude`) and recorded as an event. The target database keeps whatever was copied.
+- Everything that follows uses the included databases only (`included()`): the readiness gate, the cutover's steps and drain, verification and the verdict, the write freeze, alerts, metrics, clean up, the report and the run history. So an excluded database no longer blocks the gate, and the cutover and its verdict cover the others.
+- Refused during a cutover (abort it first, as for Stop and Restart from zero), while its source database is under the write freeze, after the GO verdict, and during or after clean up. Excluding is not a skip reason: after Run again the database can be selected again in the setup.
+- **Run again** now resets each database on its own. One whose engine cleanup, run-directory removal or target reset fails is marked failed in the operation with its reason, kept Stopped with that reason, and the others are still reset. The operation then fails with every database's outcome, and the migration stays started and paused, so the databases already reset do not launch; Run again retries once the cause is fixed. Clean up already continued past one database's failure; Restart from zero concerns one database.
+
+Not done here: cutting over one database on its own, or an optional "cut over together" group. Excluding a database and migrating it later (Run again, or a new migration) covers the customer's case without a second cutover path.
+
+Tests:
+- `TestExcludeFailedDatabase`: two databases In sync; one's slot is dropped on the source, so it goes to Restart required and the gate fails. Before: no way to exclude it (404). After: a wrong name is refused; excluding removes its slot, publication, origin and run directory, keeps its target rows, writes one audit entry, ends its alerts and its gate conditions; the cutover of the other ends GO with identical rows; clean up leaves the excluded target database alone.
+- `TestRerunContinuesPastFailedReset`: the first database's target refuses connections, so its reset fails. Before: the operation stopped there and the second database kept its slot and its state. After: the first database's step failed, the second's done (Pending, nothing left on the clusters), nothing launched; once fixed, Run again finishes.
+
+
+## D130. A pooler or standby endpoint is one blocker (Anco failure 1, R2.1)
+On the Anco migration the target endpoint was PgBouncer, which knew only defaultdb. Preflight connected to defaultdb, so every cluster check passed, and then each migrated database's target checks failed with "Could not check: FATAL: bouncer config error (08P01)". Nothing said the endpoint was a pooler. The same cascade follows from a standby: preflight said "one endpoint is a standby" and still ran every database's checks.
+
+Preflight now connects to each migrated database through each endpoint right after the session check (`direct_endpoint`, hard). A refusal from a pooler (SQLSTATE 08P01 with "bouncer" or "no such database" in the message; PostgreSQL itself answers 3D000) is one blocker per side that names the databases, quotes the pooler's answer and says to use the cluster's direct primary host and port. A standby gives the same advice under `primary`. Either one skips the per-database and sampling checks, which could only fail the same way. When the pooler refuses even the maintenance database, the `connect` blocker says so and the trusted-sources check is info ("not checked"), since a pooler did answer. Other connection errors (a target database not created yet) stay with the checks that own them. A session-mode pooler that knows every database still passes, as before (`TestPoolerInFront`, `TestMigrationThroughSessionPooler`); a transaction-mode pooler is still refused by `session_pinning`.
+
+The connection test says the same, with two new lines: `primary` (pg_is_in_recovery) and `endpoint`. It probes the migration's chosen databases; before any are chosen it asks for a database that cannot exist, which PostgreSQL answers with "does not exist" and a pooler that knows only some databases refuses. `pg.Explain` turns a pooler refusal into the same advice wherever a connection fails.
+
+Tests:
+- `TestPreflightPoolerEndpoint`: PgBouncer (session mode) knowing only defaultdb in front of the target, with the migrated database present behind it. Before: four blockers, three of them "Could not check: … no such database". After: one blocker, `direct_endpoint` on the target, and the connection test reports the pooler with and without chosen databases.
+- `TestPoolerRefusal` (unit): the Anco message and PgBouncer's "no such database" are pooler refusals; PostgreSQL's 3D000 and a refused startup parameter are not.
+
+## D131. Extension members are not conflicts or extra objects (Anco failure 11, R4.2)
+The conflict check listed every relation in both databases by name, so pg_buffercache's view (installed on both sides; on the target by a superuser, as pgextwlist does) was a hard conflict, and the platform's own pg_stat_statements and pg_stat_statements_info on the target were "objects only on the target". They belong to their extensions, which the copy creates or finds, not to the customer.
+
+`dst_conflicts` and `dst_extra_objects` now leave out every relation with a `pg_depend` row of type `e`, on both sides, as Restart from zero already does (D119). The extensions check reads what the target database already has installed and says that a source extension installed there is satisfied (`installed_on_target` in the evidence); it was never a blocker, but nothing said so. A user table on both sides is still a conflict.
+
+Test: `TestPreflightIgnoresExtensionMembers`: pg_buffercache on both sides, pg_stat_statements on the target only, and a user table on both. Before: `dst_conflicts` listed public.pg_buffercache, `dst_extra_objects` warned about pg_stat_statements and pg_stat_statements_info, and the extensions check did not mention the installed extension. After: only public.clash conflicts, no extra objects, and pg_buffercache is reported as already installed.
+
+## D132. The apply-rate check compares rows written, not commits (Anco failure 7, R1.3)
+On the Anco source the apply-rate warning compared 97.3 commits a second with about 5 transactions a second applied. The commits came from `pg_stat_database.xact_commit`, which counts read-only transactions, and those cost the apply nothing, so the warning overstated the load.
+
+Preflight now reads each migrated database's `pg_stat_user_tables` (`n_tup_ins + n_tup_upd + n_tup_del`) at both ends of the sampling window, on one connection per database, and compares the rows changed a second with `assumed_apply_tps`. That setting is measured with single-row transactions, so the comparison assumes the worst case, one row per transaction, and the message says so, along with the commits a second (read-only ones included) and the cluster's WAL bytes a second for context. The check is now titled "Write rate within the engine's apply rate". The queries belong to the throughput sample, as the commit counts did: if any fails, every check fed by the sample says it could not check.
+
+Not done here: R1.3's benchmark of the apply from the runner to the target, and blocking (accept-risk) below 1.5 times the peak write rate. The existing "Measure apply rate" calibration is the benchmark for now.
+
+Test: `TestPreflightWriteRateFromRowChanges`: one database running about 390 read-only transactions a second, one writing about 36 rows a second in 18 transactions. Before: both warned on their commit rate. After: the read-only database passes (0 rows a second) and the busy one warns on its 36 rows a second.
+
+## D133. Exact grant scripts for unreadable tables and the heartbeat (Anco failures 2 and 3, R3.1)
+On Anco the migration user could not read 245, 21, 8 and 5 tables, and could not create the heartbeat schema. The advice was "Grant SELECT on them to the admin user, or migrate as their owner" and "Grant CREATE on the database to the admin user". The admin user was doadmin, which is not a superuser: it cannot grant pg_read_all_data, so the user created through the API stayed without grants, and the customer's doadmin credential was used in the end.
+
+`read_privs` now puts a grant script in its evidence (`fix_sql`, shown as Fix SQL with a copy button, as for replica identity). It is grouped by the role that can run each part: one `-- run as <owner>` block per table owner, holding `GRANT USAGE ON SCHEMA` for the schemas that owner owns and the user cannot use, then `GRANT SELECT ON` each table (`ON SEQUENCE` for sequences). The public schema of PostgreSQL 15 and later belongs to pg_database_owner, so its block is the database owner's. Up to 1,000 objects are listed. A commented alternative, `GRANT pg_read_all_data TO <user>`, follows when the role exists. A table in a schema the user has no USAGE on now counts as unreadable too: it has SELECT but the copy cannot reach it.
+
+The remediation reads whether the connected user is a superuser or holds ADMIN OPTION on pg_read_all_data. If it does, it says the user can grant pg_read_all_data to itself. If not, it says so plainly: the user cannot grant pg_read_all_data or grant on tables it does not own, so it cannot fix this alone. The owners run the script, or the operator chooses to migrate with the cluster's admin credential (doadmin on DigitalOcean) instead, by changing the source connection's user, which the audit log records. When the connected user is already doadmin, it says that credential is not enough and names the objects' owner or a superuser from the platform.
+
+`heartbeat_possible` gives the database owner's `GRANT CREATE ON DATABASE <db> TO <user>` under `-- run as <owner>`, says only the owner or a superuser can grant it, and offers the same choice, or turning the heartbeat off. `row_security` now says that only a superuser can give a role BYPASSRLS, which a non-superuser admin cannot, and offers the same choice.
+
+Not done here: R3.1's provider detection and per-provider role plan. The advice names DigitalOcean's doadmin, the only provider seen so far.
+
+Tests:
+- `TestPreflightPrivilegeScripts`: a database owned by one role, a schema and two tables it owns, a table owned by a second role, and a table owned by doadmin. As doadmin, and as a login user like the one created through the API. Before: generic advice, no script. After: one block per owner with the schema USAGE under its owner, the database owner's GRANT CREATE, and the statement that the user cannot grant pg_read_all_data, with the admin credential offered.
+- `TestReadPrivsAdviceAbility` (unit): with and without ADMIN OPTION on pg_read_all_data; sequences get `ON SEQUENCE`.
+
+## D144. pg_cron's tables do not block a database for row security
+
+Found with the Anco-like fixture (`spikes/env/anco-fixture.sh`), the same bug class as D131. pg_cron's `cron.job` and `cron.job_run_details` belong to the superuser who created the extension and have row security (each user sees their own jobs). Preflight counted them as tables whose policies hide rows from doadmin: a hard blocker on any database with pg_cron installed. An extension's tables are not copied as tables; the engine copies only its configuration rows when it creates the extension, and those doadmin can read are doadmin's own jobs, which is what should move. `row_security` now leaves out extension members (`pg_depend.deptype = 'e'`).
+
+The same fixture showed that the publication check must not change: the engine's publication (`FOR TABLE`) does include an extension's configuration tables, and creating it failed with `must be owner of table job` when it was tried for this database. A database with pg_cron therefore keeps using test_decoding. Test: `TestExtensionTablesAreNotUserTables` (failed before: `row_security blocker ... cron.job`).
+
+## D145. Preflight says when the target user cannot create an extension
+
+Found with the Anco-like fixture: `vector` (like `pg_cron`) is not a trusted extension, so a target admin that is not a superuser cannot create it unless the platform allows it. Preflight said "all source extensions are available on the target", and the launch then failed the database permanently with `permission denied to create extension "vector"`. The new `extension_create` check lists the source extensions that the target database does not already have, that are not trusted, and that the target user cannot create as a superuser or through a visible `extwlist.extensions` allow list. It is a warning, not a blocker, because a platform's allow list (DigitalOcean's) is not always visible to a session, and a false blocker would stop a migration that works. Test: `TestPreflightNamesUncreatableExtension` (failed before: no such check).
+
+## D146. Changes to an extension's own tables are not applied on the target
+
+Found with the Anco-like fixture: pg_cron records every run in `cron.job_run_details` on the source. In a database with pg_cron (which uses test_decoding, D144), the engine decoded those inserts and applied them to the target's `cron.job_run_details`, which belongs to the superuser who created the extension there: `permission denied for table job_run_details`, and defaultdb failed while streaming, 10 seconds after its first job ran. The other three databases were unaffected.
+
+An extension's configuration tables (`pg_extension.extconfig`) are not the customer's tables: the extension owns them on each side. At launch, with an engine that filters the changes it streams (upwell.14, D122), Upwell adds them to the engine's `[exclude-table]` filter and records an event naming them. A selection in "only" mode already leaves them out (pgcopydb refuses `include-only-table` with `exclude-table`). What this does not do: carry pg_cron's jobs over to the target. They were not copied before either when the target already had pg_cron (the platform installs it); moving them, paused until cutover, is R4.5 and still open.
+
+Tests: `TestAncoFixtureHappyPath` (failed before at streaming with the error above), `TestExcludeTablesFromFilters`.
+
+## D147. The cutover leaves an extension's own sequences alone
+
+Found with the Anco-like fixture, once D146 let defaultdb stream: the cutover's sequence step set every sequence of the source on the target, pg_cron's `cron.jobid_seq` included. On the target it belongs to the superuser who created the extension: `permission denied for sequence jobid_seq`, and the database ended NO-GO although its data matched. An extension's sequences (`pg_depend.deptype = 'e'`) are now neither synced nor compared, like its tables (D131, D144, D146). With that fixed, verification's row counts failed next on `cron.job_run_details` ("query would be affected by row-level security policy"): verification listed an extension's tables as migrated tables. They are now left out of the tables verification compares, as its index and view comparisons already did. Tests: `TestSequenceSyncLeavesExtensionSequences` (failed before with that error), `TestAncoFixtureHappyPath` (NO-GO on row counts before).
+
+## D148. An active pg_cron job is a writer at the cutover
+
+Found with the Anco-like fixture: the cutover's "writers stopped" step samples row changes for a few seconds, and a pg_cron job (every 10 seconds, every minute, nightly) can fall between the samples. The step passed with "no row changes detected", the job wrote again, and verification ended NO-GO for defaultdb. NO-GO was the correct verdict, but it came after the drain, and the reason it gave did not name the writer.
+
+The step now also lists the source's active pg_cron jobs that run in a migrated database (pg_cron keeps them in `cron.database_name`; a non-superuser sees its own jobs) and treats them like detected writes: the cutover stops before its heartbeat, naming each job with its schedule and saying how to pause it. `cron.alter_job` is the superuser's by default in pg_cron 1.6, so the message also gives `cron.unschedule` after saving the jobs' definitions. An Admin can override, as for any detected write. With the write freeze the check is skipped: each job runs in a new session, which the freeze makes read-only.
+
+Still open (R4.5): the jobs are not created on the target. In the fixture the target already had pg_cron (as the platform installs it), and its `cron.job` was empty after the cutover. Test: `TestAncoFixtureHappyPath` (the first cutover is refused, naming `heartbeat-10s`; after pausing the jobs, GO).
+
+## D149. Preflight warns when keyless tables would make a bulk delete unappliable
+
+Step 3's keyless-prune scenario, on the Anco-like fixture: `analytics.metrics_raw` (40 000 rows, REPLICA IDENTITY FULL, no index), `DELETE ... WHERE value < 50` on the source while streaming (20 000 rows). After 3 minutes the target had still not applied them. The engine applies each deleted row as its own DELETE matching every column; with no index each one scans the table, so the cost is rows deleted times table size. Anco's daily prune of a million rows on a keyless table cannot keep pace this way.
+
+The new `identity_full_scan` warning lists tables with REPLICA IDENTITY FULL, no index at all and at least 10 000 rows (by the planner's estimate), and says what to do: a primary key, or an index on a selective column (which the target gets too), or no bulk changes on them until the cutover. A warning, not a blocker: inserts are unaffected, and many keyless tables are append-only. Making the apply itself fast (a temporary index on the target, R1.4's keyless modes) is not done. Test: `TestKeylessBulkDeleteApply` (failed before: 3 min without catching up and no warning).

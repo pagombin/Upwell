@@ -53,7 +53,17 @@ type DatabaseSpec struct {
 	// management extension, D76). Written to the run directory's filters
 	// file at the start, and reused from it on resume.
 	ExcludeSchemas []string
-	ExtraArgs      []string // test hook only; never set from the API
+	// Filters is the whole filters file when a selection leaves out more
+	// than schemas (D122); it replaces the one ExcludeSchemas would write.
+	Filters string
+	// ClientBinDir holds the PostgreSQL client tools the engine runs
+	// (pg_dump, pg_restore, psql): the source's own major version (D120).
+	// Empty: whichever are first on the PATH.
+	ClientBinDir string
+	// SkipItems are restore entries the engine leaves out (patch 0015):
+	// "oid <catalog> <object>" or "name <restore list name>" (D121).
+	SkipItems []string
+	ExtraArgs []string // test hook only; never set from the API
 }
 
 // RunPlan is the exact command for one database: what the dry run shows.
@@ -137,6 +147,14 @@ type Retargeter interface {
 	Retarget(ctx context.Context, d DatabaseSpec) (bool, error)
 }
 
+// CopyWatcher is implemented by an engine whose base copy runs in a process
+// of its own beside the processes that stream changes (R7.1, D140).
+type CopyWatcher interface {
+	// CopyProcessGone reports, from the titles of a unit's live processes,
+	// that streaming started and the copy process is no longer among them.
+	CopyProcessGone(titles []string) bool
+}
+
 // StopResult reports how a stop went.
 type StopResult struct {
 	Duration          time.Duration `json:"duration_ms"`
@@ -149,4 +167,7 @@ type StopResult struct {
 type CleanupOptions struct {
 	DropHeartbeat bool
 	RemoveWorkDir bool
+	// KeepTarget leaves the target database as it is: only the replication
+	// origin (a cluster-wide catalog) is dropped there (D143).
+	KeepTarget bool
 }
