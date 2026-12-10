@@ -129,6 +129,7 @@ var Catalog = []check.Definition{
 	cd("dst_extra_objects", check.ScopeDatabase, "Objects only on the target", "warning"),
 	cd("dst_database", check.ScopeDatabase, "Target database", "hard"),
 	cd("extensions", check.ScopeDatabase, "Extensions available on the target", "hard"),
+	cd("identity_full_scan", check.ScopeDatabase, "Updates and deletes on keyless tables can keep pace", "warning"),
 	cd("extension_create", check.ScopeDatabase, "The target user can create the extensions", "warning"),
 	cd("xml_support", check.ScopeDatabase, "Target supports xml", "hard"),
 	cd("slot_exists", check.ScopeDatabase, "No leftover replication slot", "hard"),
@@ -933,6 +934,22 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 			"Add a primary key if the table can hold identical rows.", map[string]any{"tables": fullNoKey})
 	} else {
 		p.ok("Every table with full replica identity has a unique key.", map[string]any{})
+	}
+
+	// D149: with REPLICA IDENTITY FULL and no index at all, every UPDATE
+	// or DELETE the engine applies finds its row by scanning the table: a
+	// bulk delete of k rows costs k scans. 20 000 deletes on a 40 000-row
+	// table had not applied after 3 minutes in the Anco-like fixture.
+	p = r.probe(ctx, "identity_full_scan", "", d.Source)
+	scans, scansN := p.sample(sc, `SELECT format('%I.%I (about %s rows)', n.nspname, c.relname, c.reltuples::bigint) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+		WHERE c.relkind = 'r' AND c.relreplident='f' AND c.reltuples >= 10000 AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_temp%'
+		AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisvalid)
+		AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = 'pg_class'::regclass AND x.objid = c.oid AND x.deptype = 'e') ORDER BY c.reltuples DESC`, 100)
+	if scansN > 0 {
+		p.emit(check.Warning, false, fmt.Sprintf("%d table(s) with REPLICA IDENTITY FULL have no index at all (for example %s). The target applies each updated or deleted row by scanning the whole table, so a bulk UPDATE or DELETE of many rows (a nightly prune) can take hours to apply, and the migration falls behind meanwhile.", scansN, scans[0]),
+			"Give these tables a primary key, or at least an index on a selective column (the target gets the same index), before the migration starts; or stop bulk updates and deletes on them until the cutover.", map[string]any{"tables": scans})
+	} else {
+		p.ok("Every table with full replica identity has an index the target can use to find rows.", map[string]any{"tables": []string{}})
 	}
 
 	simple := []struct{ id, q, msg, fix, names string }{

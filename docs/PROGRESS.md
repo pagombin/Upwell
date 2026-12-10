@@ -32,6 +32,7 @@ Work from the customer bundles of 9 December and the recommendations written aft
 | Verification counted pg_cron's `cron.job_run_details` as a migrated table: NO-GO | fixed (D147) | `TestAncoFixtureHappyPath` |
 | A pg_cron job every 10 s slipped past the cutover's write sample; NO-GO after the drain, without naming the writer | fixed (D148) | `TestAncoFixtureHappyPath`: the cutover is refused naming the three jobs; after pausing them, GO |
 | Fixture happy path (Step 3, scenario 1): four databases, base copy, streaming, cutover, verification | pass, 100 s | `TestAncoFixtureHappyPath`: every object Deployed (17, 15, 15, 15), GO; pg_cron jobs are not created on the target (R4.5, open) |
+| Keyless prune (Step 3): 20 000 deletes on a 40 000-row keyless table not applied after 3 min, with no warning | warned (D149); the apply itself is still slow (R1.4 open) | `TestKeylessBulkDeleteApply` |
 | `TestBaseCopyTargetRestarted` restarted the default pair's target even when the suite ran against another pair | fixed (test harness) | the data directory now follows `UPWELL_IT_DST_SOCK` |
 
 ## Data safety after the base copy (Part 1 to 4 request, 2026-10-14), branch `claude/new-session-agkd2d`

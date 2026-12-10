@@ -238,3 +238,45 @@ func TestSequenceSyncLeavesExtensionSequences(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Step 3: a bulk prune on a keyless table. With REPLICA IDENTITY FULL each
+// deleted row is applied on the target as its own DELETE that matches on
+// every column; without an index each one scans the table. Either the apply
+// keeps pace, or preflight said so before streaming started.
+func TestKeylessBulkDeleteApply(t *testing.T) {
+	ancoFixture(t)
+	ancoTargetExtensions(t)
+	db := "analytics"
+	exec1(t, ancoSrc, db, `ALTER TABLE event_log REPLICA IDENTITY FULL; ALTER TABLE audit_trail REPLICA IDENTITY FULL; ALTER TABLE metrics_raw REPLICA IDENTITY FULL;
+		INSERT INTO metrics_raw(metric, value) SELECT 'cpu', g % 100 FROM generate_series(1, 35000) g; ANALYZE metrics_raw`)
+	e := newEnv(t, "", orch.TestHooks{})
+	id := e.defineMigration("Anco keyless", []string{db}, map[string]any{"_source_port": ancoSrcPort, "_target_port": ancoDstPort})
+	warned := ""
+	for _, r := range e.preflight(id).Results {
+		if r.Level == "blocker" {
+			t.Fatalf("blocker %s: %s", r.CheckID, r.Message)
+		}
+		if r.Level == "warning" && strings.Contains(r.Message, "metrics_raw") && strings.Contains(r.Message, "scan") {
+			warned = r.CheckID + ": " + r.Message
+		}
+	}
+	e.do("POST", "/api/v1/migrations/"+id+"/start", map[string]any{"warnings_reviewed": true}, nil, 200)
+	e.waitDBState(id, db, 5*time.Minute, orch.DInSync)
+	exec1(t, ancoSrc, db, `DELETE FROM metrics_raw WHERE value < 50`)
+	want := ancoSQL(t, ancoSrcPort, db, "SELECT count(*) FROM metrics_raw")
+	start := time.Now()
+	caught := false
+	for time.Since(start) < 3*time.Minute {
+		if ancoSQL(t, ancoDstPort, db, "SELECT count(*) FROM metrics_raw") == want {
+			caught = true
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	took := time.Since(start).Round(time.Second)
+	t.Logf("20000 deletes on a 40000-row keyless table: caught up %v after %s; preflight: %q", caught, took, warned)
+	if (!caught || took > time.Minute) && warned == "" {
+		t.Errorf("the apply took %s (caught up: %v) and preflight did not warn about the keyless table", took, caught)
+	}
+	e.abortAndClean(id, "Anco keyless")
+}
