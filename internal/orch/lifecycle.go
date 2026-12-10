@@ -816,6 +816,26 @@ func (o *Orchestrator) launch(ctx context.Context, m Migration, d Database) erro
 		o.Event(ctx, m.ID, d.SourceName, "selection", "info", fmt.Sprintf("%s: %d objects left out of the migration by its object selection", d.SourceName, len(sel.Skipped)),
 			map[string]any{"skipped": sel.Skipped, "mode": d.Selection.Mode})
 	}
+	// D146: an extension's configuration tables (pg_cron's cron.job and its
+	// run history) change on the source while the migration runs. They are
+	// not the customer's tables and belong on the target to the user who
+	// created the extension, so applying their changes failed the database
+	// ("permission denied for table job_run_details"). The engine leaves
+	// their changes out through its filters.
+	if !spec.Offline {
+		if ver, verr := o.eng.Version(ctx); verr == nil && pgpack.EngineFiltersChanges(ver) {
+			xt, err := extensionConfigTables(ctx, src.WithDB(d.SourceName))
+			if err != nil {
+				done("failed: " + err.Error())
+				return o.dbFailed(ctx, m, d, engine.FailTransient, "listing the extensions' configuration tables: "+err.Error())
+			}
+			if f := pgpack.ExcludeTables(spec.Filters, xt); f != spec.Filters {
+				spec.Filters = f
+				o.Event(ctx, m.ID, d.SourceName, "selection", "info", fmt.Sprintf("%s: changes to the extensions' own tables are not applied on the target: %s", d.SourceName, strings.Join(xt, ", ")),
+					map[string]any{"tables": xt})
+			}
+		}
+	}
 	// D88: the clusters' addresses may have changed since preflight.
 	if _, _, err := o.SyncFirewall(ctx); err != nil {
 		o.logf("warn", "orchestrator", m.ID, d.SourceName, "", "cluster firewall list: %v", err)

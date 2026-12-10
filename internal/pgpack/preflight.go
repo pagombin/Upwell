@@ -129,6 +129,7 @@ var Catalog = []check.Definition{
 	cd("dst_extra_objects", check.ScopeDatabase, "Objects only on the target", "warning"),
 	cd("dst_database", check.ScopeDatabase, "Target database", "hard"),
 	cd("extensions", check.ScopeDatabase, "Extensions available on the target", "hard"),
+	cd("extension_create", check.ScopeDatabase, "The target user can create the extensions", "warning"),
 	cd("xml_support", check.ScopeDatabase, "Target supports xml", "hard"),
 	cd("slot_exists", check.ScopeDatabase, "No leftover replication slot", "hard"),
 	cd("origin_exists", check.ScopeDatabase, "No leftover replication origin", "hard"),
@@ -893,12 +894,14 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 	}
 
 	// Row-level security that applies to the admin user: the engine's COPY
-	// would return only the rows its policies allow, silently.
+	// would return only the rows its policies allow, silently. An extension's
+	// own tables are not copied as tables (D144).
 	p = r.probe(ctx, "row_security", "", d.Source)
 	rls, rlsN := p.sample(sc, `SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
 		WHERE c.relkind IN ('r','p') AND c.relrowsecurity AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_temp%'
 		AND NOT (SELECT rolbypassrls OR rolsuper FROM pg_roles WHERE rolname=current_user)
-		AND (c.relforcerowsecurity OR NOT pg_has_role(c.relowner, 'USAGE'))`, 100)
+		AND (c.relforcerowsecurity OR NOT pg_has_role(c.relowner, 'USAGE'))
+		AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid='pg_class'::regclass AND x.objid=c.oid AND x.deptype='e')`, 100)
 	if rlsN > 0 {
 		p.emit(check.Blocker, true, fmt.Sprintf("%d table(s) have row-level security that applies to %s (for example %s): the copy would contain only the rows its policies allow, and verification cannot read them all.", rlsN, e.Source.User, rls[0]),
 			"Disable or relax the policies for the migration (ALTER TABLE ... NO FORCE ROW LEVEL SECURITY when the admin user owns the table), or migrate with a user that bypasses row-level security. Only a superuser can give a role BYPASSRLS (ALTER ROLE ... BYPASSRLS): a non-superuser admin such as DigitalOcean's doadmin cannot; otherwise "+adminCredentialChoice(e.Source.User), map[string]any{"tables": rls})
@@ -1113,6 +1116,37 @@ func (r *Runner) databaseChecks(ctx context.Context, d DB) {
 		p.emit(check.Blocker, true, "These source extensions are not available on the target: "+strings.Join(missingExt, ", ")+"."+left, "Ask for them to be enabled on the Advanced cluster, or remove them from the source.", map[string]any{"missing": missingExt, "source": srcExt, "left_out": providerExt, "installed_on_target": present})
 	} else {
 		p.ok(fmt.Sprintf("All %d source extension(s) are available on the target.%s", len(srcExt)-len(providerExt), left), map[string]any{"source": srcExt, "left_out": providerExt, "installed_on_target": present})
+	}
+
+	// D145: an extension the target database does not have yet is created
+	// by the target user at launch. PostgreSQL lets a non-superuser create
+	// only a trusted extension; anything else needs the platform's allow
+	// list (pgextwlist, as on DigitalOcean) or a superuser. The allow list
+	// is not always visible to a session, so this is a warning.
+	cp := r.probe(ctx, "extension_create", "", d.Source)
+	var dstSuper bool
+	var allow string
+	cp.rowMaybe(r.dst, `SELECT rolsuper, coalesce(current_setting('extwlist.extensions', true), '') FROM pg_roles WHERE rolname = current_user`, nil, &dstSuper, &allow)
+	allowed := map[string]bool{}
+	for _, n := range strings.Split(allow, ",") {
+		allowed[strings.TrimSpace(n)] = true
+	}
+	trusted := map[string]bool{}
+	for _, n := range cp.strings(r.dst, `SELECT v.name FROM pg_available_extension_versions v JOIN pg_available_extensions a ON a.name = v.name AND a.default_version = v.version WHERE v.trusted`) {
+		trusted[n] = true
+	}
+	var cannot []string
+	for _, x := range srcExt {
+		if _, prov := ProviderExtensions[x]; prov || installed[x] || !avail[x] || dstSuper || trusted[x] || allowed[x] {
+			continue
+		}
+		cannot = append(cannot, x)
+	}
+	if len(cannot) > 0 {
+		cp.emit(check.Warning, false, fmt.Sprintf("As far as Upwell can tell, %s cannot create these extensions on the target: %s. They are not trusted extensions and %s is not a superuser. Unless the platform allows them (DigitalOcean's extension allow list does), the launch fails for this database with \"permission denied to create extension\".", e.Target.User, strings.Join(cannot, ", "), e.Target.User),
+			"Create them in the target database first as a user who can (CREATE EXTENSION ...), or confirm that the platform allows them, then run preflight again.", map[string]any{"extensions": cannot})
+	} else {
+		cp.ok("The target user can create every extension the target database does not have yet.", map[string]any{"extensions": []string{}})
 	}
 
 	// xml columns need a target built with XML support; without it the

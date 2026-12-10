@@ -77,7 +77,9 @@ func TestBaseCopyTargetConnectionClosed(t *testing.T) {
 }
 
 func TestBaseCopyTargetRestarted(t *testing.T) {
-	data := envStr("UPWELL_IT_DST_DATA", "/var/tmp/upwell-spike/target")
+	// The target under test, not always the default pair's: restarting
+	// another pair's target would cut a concurrent run.
+	data := envStr("UPWELL_IT_DST_DATA", dstSock+"/target")
 	ctl := envStr("UPWELL_IT_PG_CTL", "/usr/lib/postgresql/16/bin/pg_ctl")
 	if _, err := os.Stat(data + "/PG_VERSION"); err != nil {
 		t.Skipf("no local target data directory at %s", data)

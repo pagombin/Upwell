@@ -446,6 +446,21 @@ func (o *Orchestrator) cutoverWorker(ctx context.Context, m Migration, dbs []Dat
 				changing = append(changing, fmt.Sprintf("%s (%d open write transaction(s), prepared ones included: %s)", d.SourceName, len(act.OpenWriters), strings.Join(limitStrings(act.OpenWriters, 3), "; ")))
 			}
 		}
+		// D148: pg_cron writes on a schedule, which the short sample above
+		// can fall between (a job every minute, or every 10 s against a
+		// shorter sample). An active job in a migrated database is a writer,
+		// unless the write freeze makes its sessions read-only.
+		var names []string
+		for _, d := range dbs {
+			names = append(names, d.SourceName)
+		}
+		if p.WriteFreeze {
+			// Each job runs in a new session, which the freeze makes read-only.
+		} else if jobs, err := pgpack.ActiveCronJobs(bg, src, names); err != nil {
+			op.LogDB("warn", "", "could not list the source's pg_cron jobs: %v", err)
+		} else if len(jobs) > 0 {
+			changing = append(changing, fmt.Sprintf("pg_cron jobs active on the source, which write on a schedule: %s (pause them before the cutover: SELECT cron.alter_job(jobid, active := false) FROM cron.job, which pg_cron lets only the superuser run unless it was granted, or cron.unschedule after saving their definitions from cron.job)", strings.Join(limitStrings(jobs, 5), "; ")))
+		}
 		override := false
 		if len(changing) > 0 {
 			if role != "admin" || p.OverrideConfirm != m.Name {

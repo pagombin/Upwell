@@ -891,3 +891,33 @@ Not done here: R3.1's provider detection and per-provider role plan. The advice 
 Tests:
 - `TestPreflightPrivilegeScripts`: a database owned by one role, a schema and two tables it owns, a table owned by a second role, and a table owned by doadmin. As doadmin, and as a login user like the one created through the API. Before: generic advice, no script. After: one block per owner with the schema USAGE under its owner, the database owner's GRANT CREATE, and the statement that the user cannot grant pg_read_all_data, with the admin credential offered.
 - `TestReadPrivsAdviceAbility` (unit): with and without ADMIN OPTION on pg_read_all_data; sequences get `ON SEQUENCE`.
+
+## D144. pg_cron's tables do not block a database for row security
+
+Found with the Anco-like fixture (`spikes/env/anco-fixture.sh`), the same bug class as D131. pg_cron's `cron.job` and `cron.job_run_details` belong to the superuser who created the extension and have row security (each user sees their own jobs). Preflight counted them as tables whose policies hide rows from doadmin: a hard blocker on any database with pg_cron installed. An extension's tables are not copied as tables; the engine copies only its configuration rows when it creates the extension, and those doadmin can read are doadmin's own jobs, which is what should move. `row_security` now leaves out extension members (`pg_depend.deptype = 'e'`).
+
+The same fixture showed that the publication check must not change: the engine's publication (`FOR TABLE`) does include an extension's configuration tables, and creating it failed with `must be owner of table job` when it was tried for this database. A database with pg_cron therefore keeps using test_decoding. Test: `TestExtensionTablesAreNotUserTables` (failed before: `row_security blocker ... cron.job`).
+
+## D145. Preflight says when the target user cannot create an extension
+
+Found with the Anco-like fixture: `vector` (like `pg_cron`) is not a trusted extension, so a target admin that is not a superuser cannot create it unless the platform allows it. Preflight said "all source extensions are available on the target", and the launch then failed the database permanently with `permission denied to create extension "vector"`. The new `extension_create` check lists the source extensions that the target database does not already have, that are not trusted, and that the target user cannot create as a superuser or through a visible `extwlist.extensions` allow list. It is a warning, not a blocker, because a platform's allow list (DigitalOcean's) is not always visible to a session, and a false blocker would stop a migration that works. Test: `TestPreflightNamesUncreatableExtension` (failed before: no such check).
+
+## D146. Changes to an extension's own tables are not applied on the target
+
+Found with the Anco-like fixture: pg_cron records every run in `cron.job_run_details` on the source. In a database with pg_cron (which uses test_decoding, D144), the engine decoded those inserts and applied them to the target's `cron.job_run_details`, which belongs to the superuser who created the extension there: `permission denied for table job_run_details`, and defaultdb failed while streaming, 10 seconds after its first job ran. The other three databases were unaffected.
+
+An extension's configuration tables (`pg_extension.extconfig`) are not the customer's tables: the extension owns them on each side. At launch, with an engine that filters the changes it streams (upwell.14, D122), Upwell adds them to the engine's `[exclude-table]` filter and records an event naming them. A selection in "only" mode already leaves them out (pgcopydb refuses `include-only-table` with `exclude-table`). What this does not do: carry pg_cron's jobs over to the target. They were not copied before either when the target already had pg_cron (the platform installs it); moving them, paused until cutover, is R4.5 and still open.
+
+Tests: `TestAncoFixtureHappyPath` (failed before at streaming with the error above), `TestExcludeTablesFromFilters`.
+
+## D147. The cutover leaves an extension's own sequences alone
+
+Found with the Anco-like fixture, once D146 let defaultdb stream: the cutover's sequence step set every sequence of the source on the target, pg_cron's `cron.jobid_seq` included. On the target it belongs to the superuser who created the extension: `permission denied for sequence jobid_seq`, and the database ended NO-GO although its data matched. An extension's sequences (`pg_depend.deptype = 'e'`) are now neither synced nor compared, like its tables (D131, D144, D146). With that fixed, verification's row counts failed next on `cron.job_run_details` ("query would be affected by row-level security policy"): verification listed an extension's tables as migrated tables. They are now left out of the tables verification compares, as its index and view comparisons already did. Tests: `TestSequenceSyncLeavesExtensionSequences` (failed before with that error), `TestAncoFixtureHappyPath` (NO-GO on row counts before).
+
+## D148. An active pg_cron job is a writer at the cutover
+
+Found with the Anco-like fixture: the cutover's "writers stopped" step samples row changes for a few seconds, and a pg_cron job (every 10 seconds, every minute, nightly) can fall between the samples. The step passed with "no row changes detected", the job wrote again, and verification ended NO-GO for defaultdb. NO-GO was the correct verdict, but it came after the drain, and the reason it gave did not name the writer.
+
+The step now also lists the source's active pg_cron jobs that run in a migrated database (pg_cron keeps them in `cron.database_name`; a non-superuser sees its own jobs) and treats them like detected writes: the cutover stops before its heartbeat, naming each job with its schedule and saying how to pause it. `cron.alter_job` is the superuser's by default in pg_cron 1.6, so the message also gives `cron.unschedule` after saving the jobs' definitions. An Admin can override, as for any detected write. With the write freeze the check is skipped: each job runs in a new session, which the freeze makes read-only.
+
+Still open (R4.5): the jobs are not created on the target. In the fixture the target already had pg_cron (as the platform installs it), and its `cron.job` was empty after the cutover. Test: `TestAncoFixtureHappyPath` (the first cutover is refused, naming `heartbeat-10s`; after pausing the jobs, GO).

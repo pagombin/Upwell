@@ -808,3 +808,40 @@ func ExtensionInventory(ctx context.Context, c *pgx.Conn) ([]InventoryItem, erro
 	}
 	return out, rows.Err()
 }
+
+// ExcludeTables adds tables (raw "schema.table" names) to a pgcopydb
+// filters file's [exclude-table] section, creating it when needed. A file
+// with [include-only-table] already leaves out every table it does not
+// list, and pgcopydb refuses the two sections together, so it is returned
+// unchanged.
+func ExcludeTables(ini string, tables []string) string {
+	if len(tables) == 0 || strings.Contains(ini, "[include-only-table]") {
+		return ini
+	}
+	const hdr = "[exclude-table]\n"
+	i := strings.Index(ini, hdr)
+	if i < 0 {
+		return ini + hdr + strings.Join(tables, "\n") + "\n"
+	}
+	return ini[:i+len(hdr)] + strings.Join(tables, "\n") + "\n" + ini[i+len(hdr):]
+}
+
+// ExtensionConfigTables lists the configuration tables of the source
+// database's extensions (pg_cron's cron.job and cron.job_run_details), as
+// raw "schema.table" names, leaving out names a filters file cannot hold.
+func ExtensionConfigTables(ctx context.Context, c *pgx.Conn) ([]string, error) {
+	rows, err := pg.QueryStrings(ctx, c, `SELECT n.nspname || '.' || r.relname FROM pg_extension x
+		CROSS JOIN LATERAL unnest(x.extconfig) AS t(oid) JOIN pg_class r ON r.oid = t.oid JOIN pg_namespace n ON n.oid = r.relnamespace
+		WHERE r.relkind IN ('r','p') ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, s := range rows {
+		schema, rel, _ := strings.Cut(s, ".")
+		if filterSafe(schema) && !strings.Contains(schema, ".") && filterSafe(rel) {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}

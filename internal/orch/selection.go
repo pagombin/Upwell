@@ -58,6 +58,15 @@ func (o *Orchestrator) resolveSelection(ctx context.Context, src pg.Conn, d Data
 	return pgpack.ResolveSelection(ctx, c, d.Selection, extraSchemas)
 }
 
+func extensionConfigTables(ctx context.Context, src pg.Conn) ([]string, error) {
+	c, err := pg.Connect(ctx, src, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close(ctx)
+	return pgpack.ExtensionConfigTables(ctx, c)
+}
+
 // SelectionOf returns a database's selection and what it leaves out now.
 func (o *Orchestrator) SelectionOf(ctx context.Context, migID, db string) (SelectionPreview, error) {
 	m, err := o.GetMigration(ctx, migID)

@@ -64,6 +64,8 @@ func listTables(ctx context.Context, c *pgx.Conn, scope Scope) (map[string]table
 	// A partitioned parent has no storage of its own: its size is its
 	// partitions', so the budget orders it correctly. The column signature
 	// includes NOT NULL, identity and generated expressions and defaults.
+	// An extension's own tables (pg_cron's run history) are the extension's
+	// on each side, not migrated rows (D147).
 	rows, err := pg.Query(ctx, c, `SELECT format('%I.%I', n.nspname, c.relname),
 		CASE WHEN c.relkind='p' THEN (SELECT COALESCE(sum(pg_total_relation_size(pt.relid)),0)::bigint FROM pg_partition_tree(c.oid) pt) ELSE pg_total_relation_size(c.oid) END,
 		GREATEST(c.reltuples,0)::bigint,
@@ -72,7 +74,8 @@ func listTables(ctx context.Context, c *pgx.Conn, scope Scope) (map[string]table
 			',' ORDER BY a.attnum) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped),''),
 		c.relreplident = 'f' AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND i.indisunique AND i.indpred IS NULL)
 		FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-		WHERE c.relkind IN ('r','p') AND c.relpersistence<>'t' AND n.nspname NOT IN ('pg_catalog','information_schema','upwell') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' AND NOT c.relispartition`)
+		WHERE c.relkind IN ('r','p') AND c.relpersistence<>'t' AND n.nspname NOT IN ('pg_catalog','information_schema','upwell') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp%' AND NOT c.relispartition
+		AND NOT EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = 'pg_class'::regclass AND x.objid = c.oid AND x.deptype = 'e')`)
 	if err != nil {
 		return nil, err
 	}
@@ -637,8 +640,11 @@ type seqVal struct {
 func sequenceValues(ctx context.Context, c *pgx.Conn, scope Scope) (map[string]seqVal, error) {
 	// pg_sequences shows last_value NULL both for a sequence never called
 	// and for one the user may not read (F4): the second is not "unused".
+	// An extension's own sequences (pg_cron's cron.jobid_seq) belong to the
+	// extension on each side and are neither synced nor compared (D147).
 	rows, err := pg.Query(ctx, c, `SELECT format('%I.%I', schemaname, sequencename), last_value, start_value, increment_by < 0,
-		has_sequence_privilege(format('%I.%I', schemaname, sequencename), 'SELECT,USAGE') FROM pg_sequences WHERE schemaname <> 'upwell'`)
+		has_sequence_privilege(format('%I.%I', schemaname, sequencename), 'SELECT,USAGE') FROM pg_sequences WHERE schemaname <> 'upwell'
+		AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = format('%I.%I', schemaname, sequencename)::regclass AND d.deptype = 'e')`)
 	if err != nil {
 		return nil, err
 	}
@@ -932,4 +938,31 @@ func fullNoKeyWhy(t tableInfo) string {
 		return ""
 	}
 	return ": REPLICA IDENTITY FULL without a unique key, so an UPDATE or DELETE of one of several identical rows was applied to all of them on the target (preflight identity_full_duplicates); add a primary key and restart this database from zero"
+}
+
+// ActiveCronJobs lists the active pg_cron jobs that run in any of dbs, as
+// "name (schedule, in database)". pg_cron keeps its jobs in the one database
+// named by cron.database_name; without pg_cron loaded there are none. Under
+// pg_cron's row security a non-superuser sees only its own jobs (D148).
+func ActiveCronJobs(ctx context.Context, src pg.Conn, dbs []string) ([]string, error) {
+	c, err := pg.Connect(ctx, src, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	var cronDB string
+	err = pg.QueryRow(ctx, c, `SELECT coalesce(current_setting('cron.database_name', true), '')`).Scan(&cronDB)
+	c.Close(ctx)
+	if err != nil || cronDB == "" {
+		return nil, err
+	}
+	cc, err := pg.Connect(ctx, src.WithDB(cronDB), 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer cc.Close(ctx)
+	var has bool
+	if err := pg.QueryRow(ctx, cc, `SELECT to_regclass('cron.job') IS NOT NULL AND has_table_privilege('cron.job', 'SELECT')`).Scan(&has); err != nil || !has {
+		return nil, err
+	}
+	return pg.QueryStrings(ctx, cc, `SELECT format('%s (%s, in %s)', coalesce(jobname, 'job ' || jobid), schedule, database) FROM cron.job WHERE active AND database = ANY($1) ORDER BY jobid`, dbs)
 }
