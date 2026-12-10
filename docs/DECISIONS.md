@@ -848,3 +848,46 @@ Not done here: cutting over one database on its own, or an optional "cut over to
 Tests:
 - `TestExcludeFailedDatabase`: two databases In sync; one's slot is dropped on the source, so it goes to Restart required and the gate fails. Before: no way to exclude it (404). After: a wrong name is refused; excluding removes its slot, publication, origin and run directory, keeps its target rows, writes one audit entry, ends its alerts and its gate conditions; the cutover of the other ends GO with identical rows; clean up leaves the excluded target database alone.
 - `TestRerunContinuesPastFailedReset`: the first database's target refuses connections, so its reset fails. Before: the operation stopped there and the second database kept its slot and its state. After: the first database's step failed, the second's done (Pending, nothing left on the clusters), nothing launched; once fixed, Run again finishes.
+
+
+## D130. A pooler or standby endpoint is one blocker (Anco failure 1, R2.1)
+On the Anco migration the target endpoint was PgBouncer, which knew only defaultdb. Preflight connected to defaultdb, so every cluster check passed, and then each migrated database's target checks failed with "Could not check: FATAL: bouncer config error (08P01)". Nothing said the endpoint was a pooler. The same cascade follows from a standby: preflight said "one endpoint is a standby" and still ran every database's checks.
+
+Preflight now connects to each migrated database through each endpoint right after the session check (`direct_endpoint`, hard). A refusal from a pooler (SQLSTATE 08P01 with "bouncer" or "no such database" in the message; PostgreSQL itself answers 3D000) is one blocker per side that names the databases, quotes the pooler's answer and says to use the cluster's direct primary host and port. A standby gives the same advice under `primary`. Either one skips the per-database and sampling checks, which could only fail the same way. When the pooler refuses even the maintenance database, the `connect` blocker says so and the trusted-sources check is info ("not checked"), since a pooler did answer. Other connection errors (a target database not created yet) stay with the checks that own them. A session-mode pooler that knows every database still passes, as before (`TestPoolerInFront`, `TestMigrationThroughSessionPooler`); a transaction-mode pooler is still refused by `session_pinning`.
+
+The connection test says the same, with two new lines: `primary` (pg_is_in_recovery) and `endpoint`. It probes the migration's chosen databases; before any are chosen it asks for a database that cannot exist, which PostgreSQL answers with "does not exist" and a pooler that knows only some databases refuses. `pg.Explain` turns a pooler refusal into the same advice wherever a connection fails.
+
+Tests:
+- `TestPreflightPoolerEndpoint`: PgBouncer (session mode) knowing only defaultdb in front of the target, with the migrated database present behind it. Before: four blockers, three of them "Could not check: … no such database". After: one blocker, `direct_endpoint` on the target, and the connection test reports the pooler with and without chosen databases.
+- `TestPoolerRefusal` (unit): the Anco message and PgBouncer's "no such database" are pooler refusals; PostgreSQL's 3D000 and a refused startup parameter are not.
+
+## D131. Extension members are not conflicts or extra objects (Anco failure 11, R4.2)
+The conflict check listed every relation in both databases by name, so pg_buffercache's view (installed on both sides; on the target by a superuser, as pgextwlist does) was a hard conflict, and the platform's own pg_stat_statements and pg_stat_statements_info on the target were "objects only on the target". They belong to their extensions, which the copy creates or finds, not to the customer.
+
+`dst_conflicts` and `dst_extra_objects` now leave out every relation with a `pg_depend` row of type `e`, on both sides, as Restart from zero already does (D119). The extensions check reads what the target database already has installed and says that a source extension installed there is satisfied (`installed_on_target` in the evidence); it was never a blocker, but nothing said so. A user table on both sides is still a conflict.
+
+Test: `TestPreflightIgnoresExtensionMembers`: pg_buffercache on both sides, pg_stat_statements on the target only, and a user table on both. Before: `dst_conflicts` listed public.pg_buffercache, `dst_extra_objects` warned about pg_stat_statements and pg_stat_statements_info, and the extensions check did not mention the installed extension. After: only public.clash conflicts, no extra objects, and pg_buffercache is reported as already installed.
+
+## D132. The apply-rate check compares rows written, not commits (Anco failure 7, R1.3)
+On the Anco source the apply-rate warning compared 97.3 commits a second with about 5 transactions a second applied. The commits came from `pg_stat_database.xact_commit`, which counts read-only transactions, and those cost the apply nothing, so the warning overstated the load.
+
+Preflight now reads each migrated database's `pg_stat_user_tables` (`n_tup_ins + n_tup_upd + n_tup_del`) at both ends of the sampling window, on one connection per database, and compares the rows changed a second with `assumed_apply_tps`. That setting is measured with single-row transactions, so the comparison assumes the worst case, one row per transaction, and the message says so, along with the commits a second (read-only ones included) and the cluster's WAL bytes a second for context. The check is now titled "Write rate within the engine's apply rate". The queries belong to the throughput sample, as the commit counts did: if any fails, every check fed by the sample says it could not check.
+
+Not done here: R1.3's benchmark of the apply from the runner to the target, and blocking (accept-risk) below 1.5 times the peak write rate. The existing "Measure apply rate" calibration is the benchmark for now.
+
+Test: `TestPreflightWriteRateFromRowChanges`: one database running about 390 read-only transactions a second, one writing about 36 rows a second in 18 transactions. Before: both warned on their commit rate. After: the read-only database passes (0 rows a second) and the busy one warns on its 36 rows a second.
+
+## D133. Exact grant scripts for unreadable tables and the heartbeat (Anco failures 2 and 3, R3.1)
+On Anco the migration user could not read 245, 21, 8 and 5 tables, and could not create the heartbeat schema. The advice was "Grant SELECT on them to the admin user, or migrate as their owner" and "Grant CREATE on the database to the admin user". The admin user was doadmin, which is not a superuser: it cannot grant pg_read_all_data, so the user created through the API stayed without grants, and the customer's doadmin credential was used in the end.
+
+`read_privs` now puts a grant script in its evidence (`fix_sql`, shown as Fix SQL with a copy button, as for replica identity). It is grouped by the role that can run each part: one `-- run as <owner>` block per table owner, holding `GRANT USAGE ON SCHEMA` for the schemas that owner owns and the user cannot use, then `GRANT SELECT ON` each table (`ON SEQUENCE` for sequences). The public schema of PostgreSQL 15 and later belongs to pg_database_owner, so its block is the database owner's. Up to 1,000 objects are listed. A commented alternative, `GRANT pg_read_all_data TO <user>`, follows when the role exists. A table in a schema the user has no USAGE on now counts as unreadable too: it has SELECT but the copy cannot reach it.
+
+The remediation reads whether the connected user is a superuser or holds ADMIN OPTION on pg_read_all_data. If it does, it says the user can grant pg_read_all_data to itself. If not, it says so plainly: the user cannot grant pg_read_all_data or grant on tables it does not own, so it cannot fix this alone. The owners run the script, or the operator chooses to migrate with the cluster's admin credential (doadmin on DigitalOcean) instead, by changing the source connection's user, which the audit log records. When the connected user is already doadmin, it says that credential is not enough and names the objects' owner or a superuser from the platform.
+
+`heartbeat_possible` gives the database owner's `GRANT CREATE ON DATABASE <db> TO <user>` under `-- run as <owner>`, says only the owner or a superuser can grant it, and offers the same choice, or turning the heartbeat off. `row_security` now says that only a superuser can give a role BYPASSRLS, which a non-superuser admin cannot, and offers the same choice.
+
+Not done here: R3.1's provider detection and per-provider role plan. The advice names DigitalOcean's doadmin, the only provider seen so far.
+
+Tests:
+- `TestPreflightPrivilegeScripts`: a database owned by one role, a schema and two tables it owns, a table owned by a second role, and a table owned by doadmin. As doadmin, and as a login user like the one created through the API. Before: generic advice, no script. After: one block per owner with the schema USAGE under its owner, the database owner's GRANT CREATE, and the statement that the user cannot grant pg_read_all_data, with the admin credential offered.
+- `TestReadPrivsAdviceAbility` (unit): with and without ADMIN OPTION on pg_read_all_data; sequences get `ON SEQUENCE`.

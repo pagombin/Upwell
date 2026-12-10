@@ -88,7 +88,13 @@ type Env struct {
 }
 
 func TestMain(m *testing.M) {
-	if out, err := exec.Command("bash", "../../spikes/env/local-clusters.sh", "up").CombinedOutput(); err != nil {
+	// Bring up (or only check) the clusters the tests use, not the defaults.
+	cmd := exec.Command("bash", "../../spikes/env/local-clusters.sh", "up")
+	cmd.Env = append(os.Environ(), "UPWELL_SPIKE_ROOT="+sockDir, fmt.Sprintf("SRC_PORT=%d", srcPort))
+	if dstSock == sockDir {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("DST_PORT=%d", dstPort))
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "local clusters are not available: %v\n%s", err, out)
 		os.Exit(1)
 	}

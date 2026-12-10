@@ -136,7 +136,7 @@ function ApplyRateCard({ mig }: { mig: string }) {
         if (r) { ops.open(r.operation_id, "Measure apply rate"); setSince(Date.now()); }
       }}>{busy === "rate" && <span className="spin" />}Measure apply rate</button>
     )}>
-      <p className="small muted">Preflight's apply_rate check compares each database's commit rate with assumed_apply_tps. The measurement creates a scratch database on both clusters, runs the engine on it, writes single-row transactions for 15 seconds and counts how many a second reach the target, for up to two minutes. It removes everything it created afterwards.</p>
+      <p className="small muted">Preflight's apply_rate check compares the rows each database inserts, updates and deletes a second (read-only transactions are not counted) with assumed_apply_tps. The measurement creates a scratch database on both clusters, runs the engine on it, writes single-row transactions for 15 seconds and counts how many a second reach the target, for up to two minutes. It removes everything it created afterwards.</p>
       {ms.error ? <ErrorState error={ms.error} retry={ms.refresh} /> : !ms.data ? <Skeleton lines={2} /> : !last ? <p className="muted">Not measured yet.</p> : (
         <div className="stack">
           <p><strong>{last.lower_bound ? "At least " : ""}{last.tps.toFixed(1)} transactions a second</strong> <span className="small muted">({last.txns} written, measured over {Math.round(last.seconds)} s by {last.by}, {time(last.ts)}; assumed_apply_tps was {last.assumed_then})</span></p>

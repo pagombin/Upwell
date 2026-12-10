@@ -244,8 +244,9 @@ type ProbeResult struct {
 	Message string `json:"message"`
 }
 
-// TestConnection runs connectivity, version and privilege probes.
-func TestConnection(ctx context.Context, c pg.Conn, kind string) []ProbeResult {
+// TestConnection runs connectivity, version and privilege probes. dbs are
+// the databases this side of the migration uses, when already chosen.
+func TestConnection(ctx context.Context, c pg.Conn, kind string, dbs ...string) []ProbeResult {
 	var out []ProbeResult
 	conn, err := pg.Connect(ctx, c, 15*time.Second)
 	if err != nil {
@@ -271,6 +272,7 @@ func TestConnection(ctx context.Context, c pg.Conn, kind string) []ProbeResult {
 	} else {
 		out = append(out, ProbeResult{"session", true, "Sessions keep their settings (no transaction pooling)."})
 	}
+	out = append(out, endpointProbes(ctx, conn, c, dbs)...)
 	var repl, super, createdb bool
 	conn.QueryRow(ctx, `SELECT rolreplication, rolsuper, rolcreatedb FROM pg_roles WHERE rolname=current_user`).Scan(&repl, &super, &createdb)
 	if kind == "source" {
@@ -290,6 +292,52 @@ func TestConnection(ctx context.Context, c pg.Conn, kind string) []ProbeResult {
 			msg = "The user cannot " + strings.Join(ap.Missing, " or ") + "."
 		}
 		out = append(out, ProbeResult{"apply_privileges", okAP, msg}, ProbeResult{"createdb", createdb || super, map[bool]string{true: "The user can create databases.", false: "The user cannot create databases."}[createdb || super]})
+	}
+	return out
+}
+
+// endpointProbes tells a primary from a standby, and a direct endpoint from
+// a pooler that cannot reach the migration's databases (D130, Anco failure
+// 1: the target's PgBouncer knew only defaultdb). Without chosen databases
+// it asks for one that cannot exist: PostgreSQL answers that it does not
+// exist, a pooler that knows only some databases refuses it.
+func endpointProbes(ctx context.Context, conn *pgx.Conn, c pg.Conn, dbs []string) []ProbeResult {
+	var out []ProbeResult
+	var rec bool
+	if err := conn.QueryRow(ctx, `SELECT pg_is_in_recovery()`).Scan(&rec); err != nil {
+		out = append(out, ProbeResult{"primary", false, "Could not check whether this is the primary: " + err.Error()})
+	} else if rec {
+		out = append(out, ProbeResult{"primary", false, "This endpoint is a standby (read-only replica); " + pg.PoolerAdvice + "."})
+	} else {
+		out = append(out, ProbeResult{"primary", true, "This endpoint is a primary."})
+	}
+	probe := dbs
+	if len(probe) == 0 {
+		probe = []string{"upwell_endpoint_probe_" + store.NewID()}
+	}
+	var refused []string
+	var first error
+	for _, d := range probe {
+		if d == c.DBName {
+			continue
+		}
+		pc, err := pg.Connect(ctx, c.WithDB(d), 15*time.Second)
+		if err == nil {
+			pc.Close(ctx)
+		} else if pg.PoolerRefusal(err) {
+			refused = append(refused, d)
+			if first == nil {
+				first = err
+			}
+		}
+	}
+	switch {
+	case len(refused) > 0 && len(dbs) > 0:
+		out = append(out, ProbeResult{"endpoint", false, fmt.Sprintf("This endpoint is a connection pooler that does not know %s (it answered %q); %s.", strings.Join(refused, ", "), pg.PoolerReply(first), pg.PoolerAdvice)})
+	case len(refused) > 0:
+		out = append(out, ProbeResult{"endpoint", false, fmt.Sprintf("This endpoint is a connection pooler that knows only some databases (it answered %q for one that does not exist), so it may not reach the databases to migrate; %s.", pg.PoolerReply(first), pg.PoolerAdvice)})
+	default:
+		out = append(out, ProbeResult{"endpoint", true, "The endpoint reaches every database (no pooler that knows only some of them)."})
 	}
 	return out
 }
@@ -359,7 +407,13 @@ func (o *Orchestrator) TestMigrationConnection(ctx context.Context, id, kind str
 	if err != nil {
 		return nil, err
 	}
-	return TestConnection(ctx, c, kind), nil
+	var names []string
+	if dbs, err := o.ListDatabases(ctx, m.ID); err == nil {
+		for _, d := range included(dbs) {
+			names = append(names, map[bool]string{true: d.TargetName, false: d.SourceName}[kind == "target"])
+		}
+	}
+	return TestConnection(ctx, c, kind, names...), nil
 }
 
 // Discover lists source databases and stores the selection candidates.

@@ -18,9 +18,9 @@ func TestVerifyDeletedRowBlocksCutover(t *testing.T) {
 	e := newEnv(t, "", orch.TestHooks{BeforeVerify: func(ctx context.Context, d orch.Database) {
 		exec1(t, dstConn, db, `DELETE FROM orders WHERE id = 123457`)
 	}})
-	seedDB(t, db, 300000)
+	seedDB(t, db, 600000)
 	id := e.defineMigration("Gate", []string{db}, map[string]any{
-		"exact_count_max_mb": 0, "verify_checksum_budget_seconds": 0, "verify_large_tables": "full", "verify_chunk_mb": 4})
+		"exact_count_max_mb": 0, "verify_checksum_budget_seconds": 0, "verify_large_tables": "full", "verify_chunk_mb": 16})
 	e.preflight(id)
 	e.do("POST", "/api/v1/migrations/"+id+"/start", map[string]any{"warnings_reviewed": true}, nil, 200)
 	e.waitDBState(id, db, 5*time.Minute, orch.DInSync)
