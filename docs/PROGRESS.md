@@ -35,6 +35,9 @@ Work from the customer bundles of 9 December and the recommendations written aft
 | Keyless prune (Step 3): 20 000 deletes on a 40 000-row keyless table not applied after 3 min, with no warning | warned (D149); the apply itself is still slow (R1.4 open) | `TestKeylessBulkDeleteApply` |
 | `TestBaseCopyTargetRestarted` restarted the default pair's target even when the suite ran against another pair | fixed (test harness) | the data directory now follows `UPWELL_IT_DST_SOCK` |
 | Full suite on the final head | 149 pass, 2 fail (environment), 1 skip | see `docs/reports/2026-12-10-anco-followup.md`: the two failures need a custom PG18 build this container lacks, and were skipped here before |
+| Bulk delete from a table with a multi-column key stopped the apply for good (`stack depth limit exceeded`, mvj4bs bluebarrydb) | fixed (D150), engine `0.18+upwell.15` | `TestEdgeBulkDeleteCompositeKey` |
+| A target restart or crash during the base copy was misdiagnosed when it landed on pg_restore, on VACUUM ANALYZE, or within a minute of a restart (full suite, connection-loss tests) | fixed (D151) | `TestRootCauseOfRestoreConnectionRefused`, `TestServerEventCrashSoonAfterRestart`, `TestRootCauseOfVacuumConnectionLost`, `TestBaseCopyTargetRestarted` |
+| Run again stopped at "Reset defaultdb" (`cannot drop the currently open database`, mvj4bs) | fixed (D152): defaultdb and the connection's own database are reset object by object, never dropped | `TestResetNeverDropsPlatformDatabases`, `TestRerunInPlace` |
 
 ## Data safety after the base copy (Part 1 to 4 request, 2026-10-14), branch `claude/new-session-agkd2d`
 

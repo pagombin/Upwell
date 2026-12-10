@@ -927,3 +927,32 @@ Still open (R4.5): the jobs are not created on the target. In the fixture the ta
 Step 3's keyless-prune scenario, on the Anco-like fixture: `analytics.metrics_raw` (40 000 rows, REPLICA IDENTITY FULL, no index), `DELETE ... WHERE value < 50` on the source while streaming (20 000 rows). After 3 minutes the target had still not applied them. The engine applies each deleted row as its own DELETE matching every column; with no index each one scans the table, so the cost is rows deleted times table size. Anco's daily prune of a million rows on a keyless table cannot keep pace this way.
 
 The new `identity_full_scan` warning lists tables with REPLICA IDENTITY FULL, no index at all and at least 10 000 rows (by the planner's estimate), and says what to do: a primary key, or an index on a selective column (which the target gets too), or no bulk changes on them until the cutover. A warning, not a blocker: inserts are unaffected, and many keyless tables are append-only. Making the apply itself fast (a temporary index on the target, R1.4's keyless modes) is not done. Test: `TestKeylessBulkDeleteApply` (failed before: 3 min without catching up and no warning).
+
+## D150. The engine batches at most 1,000 rows into a multi-column DELETE
+
+Anco (migration mvj4bs, bluebarrydb, 2026-12-10 04:02 UTC): a nightly job on the source changed about 1.8 million rows at once, and the apply failed with `ERROR: stack depth limit exceeded` (SQLSTATE 54001) at the same change on each of five automatic resumes, then the database stopped for good. The other databases kept streaming.
+
+pgcopydb 0.18 (upstream, not one of Upwell's patches) coalesces consecutive DELETEs on one table into one statement. With a single identity column that is `WHERE id IN ($1, ...)`, which PostgreSQL turns into a flat array. With two or more (a composite primary key, or REPLICA IDENTITY FULL), it is `WHERE (k1, k2) IN (($1, $2), ...)`, of up to 65,535 parameters, and PostgreSQL's parser turns that into an OR nested as deep as the row count. At the default `max_stack_depth` of 2MB, which a managed target's admin cannot raise, the target refuses it past about 7,000 rows (measured: 6,000 pass, 8,000 fail, for 2 to 32 columns). The transaction can never be applied, so no resume helps, and restarting from zero only lasts until the next such delete.
+
+Patch 0017 (build `0.18+upwell.15`) stops coalescing a multi-column DELETE at 1,000 rows, so such a transaction is applied as a series of batches. Single-column DELETEs and multi-row INSERTs keep the 65,535-parameter limit (both measured fine at the limit).
+
+Test: `TestEdgeBulkDeleteCompositeKey` (one transaction deletes 20,000 rows from a table with a two-column primary key and 20,000 from a REPLICA IDENTITY FULL table; failed before with the error above after five resumes, now GO).
+
+
+## D151. A lost connection is diagnosed in every step of the base copy
+
+The full suite run for D150 failed `TestBaseCopyTargetRestarted` and `TestBaseCopyTargetBackendCrashed`, in three ways, none of them caused by D150. Each is a gap in how Upwell explains a base copy that failed because the target restarted or reset its connections. Each depends on where the cut lands, which is why earlier runs passed.
+
+- **pg_restore's lines were not read as a lost connection.** When the target restarts while pgcopydb runs pg_restore (the schema before the copy, or indexes and constraints after it), the first error is pg_restore's own (`pg_restore: error: could not execute query: FATAL: terminating connection ...`, or a refused reconnect). These lines carry no `[TARGET]` prefix, so Upwell showed the raw error and never asked the target whether it had restarted. pg_restore only connects to the target and pg_dump only to the source, so their transport errors (not a refused password) now count as a lost connection on that side, and the reason says pg_restore or pg_dump was running.
+- **A crash soon after a restart was missed.** To tell a server process crash (the server reinitializes and the checkpointer starts again, D81) from the server's own start, Upwell needed the checkpointer to have started more than a minute after the server. A crash within a minute of a restart, such as an out-of-memory kill right after the server came back, was reported as "the server did not restart and did not reset its connections", which blames the network. Now a whole-server restart during the attempt is checked first. Otherwise, a checkpointer that started after the attempt began, under a server that was already up, means a crash, whatever the gap.
+- **VACUUM ANALYZE was not named as the step.** The reason now says the connection was lost while running VACUUM ANALYZE on a table after its copy. Before, it named no step.
+
+Tests: `TestRootCauseOfRestoreConnectionRefused`, `TestServerEventCrashSoonAfterRestart` and `TestRootCauseOfVacuumConnectionLost` (unit; each failed before). `TestBaseCopyTargetRestarted` now also accepts the post-data restore and VACUUM steps.
+
+## D152. A reset never drops defaultdb or the database the connection opens
+
+Anco (mvj4bs, 2026-12-10): Run again stopped at "Reset defaultdb" with `cannot drop the currently open database` (SQLSTATE 55006). The target's defaultdb held only what came from the source and had no grants of its own, so the reset (D142) chose to drop the whole database. That was wrong twice over. defaultdb is the platform's own database on DigitalOcean. And the drop ran over the target connection, which opens defaultdb.
+
+A reset now drops a target database as a whole only when it is not one of the platform's databases (`defaultdb`, `postgres`, `template0`, `template1`, `_dodb`) and not the database the target connection opens. Otherwise the reset drops the source's relations and the upwell schema, as D142 does, and the next launch's restore recreates the rest. The check sits in front of the `DROP DATABASE` as well, so that statement can never run on such a database.
+
+Test: `TestResetNeverDropsPlatformDatabases` (unit; failed before for the connection's own database). `TestRerunInPlace` covers the object-by-object reset.

@@ -47,6 +47,8 @@ type classes struct {
 	// INDEX the lost connection was running.
 	pendingLost string
 	failedIndex string
+	// failedVacuum: the table whose VACUUM ANALYZE the lost connection ran.
+	failedVacuum string
 }
 
 var (
@@ -54,7 +56,12 @@ var (
 	failedTableRe = regexp.MustCompile(`Failed to copy data for table with oid (\d+)`)
 	bareLostRe    = regexp.MustCompile(`^(SSL error|SSL SYSCALL|server closed the connection|could not receive data from server|could not send data to server|unexpected eof|terminating connection|no connection to the server)`)
 	sideRe        = regexp.MustCompile(`^\[(SOURCE|TARGET)[^\]]*\] `)
-	indexSQLRe    = regexp.MustCompile(`^\[TARGET[^\]]*\] SQL query: CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?(\S+) ON (?:ONLY )?(\S+)`)
+	// pg_restore connects only to the target and pg_dump only to the
+	// source; their lines carry no [TARGET]/[SOURCE] prefix. Only transport
+	// failures count: a refused password is not a lost connection.
+	dumpLostRe  = regexp.MustCompile(`^(pg_restore|pg_dump): (?:error: )?(.*(Connection refused|server closed the connection|could not receive data from server|could not send data to server|SSL error|SSL SYSCALL|unexpected eof|terminating connection|Connection timed out|no connection to the server).*)$`)
+	vacuumSQLRe = regexp.MustCompile(`^\[TARGET[^\]]*\] SQL query: VACUUM (?:\(?ANALYZE\)? )?(\S+)`)
+	indexSQLRe  = regexp.MustCompile(`^\[TARGET[^\]]*\] SQL query: CREATE (?:UNIQUE )?INDEX (?:IF NOT EXISTS )?(\S+) ON (?:ONLY )?(\S+)`)
 )
 
 // note records one error line.
@@ -65,6 +72,12 @@ func (c *classes) note(msg string) {
 	if m := connLostRe.FindStringSubmatch(msg); m != nil && c.connLost == "" {
 		c.connLost, c.connLostMsg = strings.ToLower(m[1]), m[2]
 	}
+	if m := dumpLostRe.FindStringSubmatch(msg); m != nil && c.connLost == "" {
+		c.connLost, c.connLostMsg = "target", m[1]+": "+m[2]
+		if m[1] == "pg_dump" {
+			c.connLost = "source"
+		}
+	}
 	if bareLostRe.MatchString(msg) && c.pendingLost == "" {
 		c.pendingLost = msg
 	}
@@ -73,6 +86,9 @@ func (c *classes) note(msg string) {
 	}
 	if m := indexSQLRe.FindStringSubmatch(msg); m != nil && c.connLost != "" && c.failedIndex == "" {
 		c.failedIndex = "index " + m[1] + " on " + m[2]
+	}
+	if m := vacuumSQLRe.FindStringSubmatch(msg); m != nil && c.connLost != "" && c.failedVacuum == "" {
+		c.failedVacuum = m[1]
 	}
 	if m := failedTableRe.FindStringSubmatch(msg); m != nil && c.failedTable == "" {
 		c.failedTable = "table with oid " + m[1]
@@ -103,6 +119,12 @@ func (c classes) connLostSummary(table string) string {
 		during = " while copying " + table
 	} else if c.failedIndex != "" {
 		during = " while creating " + c.failedIndex
+	} else if c.failedVacuum != "" {
+		during = " while running VACUUM ANALYZE on " + c.failedVacuum + " after its copy"
+	} else if strings.HasPrefix(c.connLostMsg, "pg_restore:") {
+		during = " while pg_restore was restoring the schema on the target (tables, or indexes and constraints after the copy)"
+	} else if strings.HasPrefix(c.connLostMsg, "pg_dump:") {
+		during = " while pg_dump was dumping the schema from the source"
 	}
 	return fmt.Sprintf("the connection to the %s was closed under the engine%s (%s)", c.connLost, during, c.connLostMsg)
 }

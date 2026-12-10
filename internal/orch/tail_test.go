@@ -3,6 +3,7 @@ package orch
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // The droplet's base copy failure (2026-10-11): the target connection was
@@ -69,5 +70,80 @@ func TestRootCauseOfIndexConnectionTimeout(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("root cause %q does not contain %q", got, want)
 		}
+	}
+}
+
+// Full suite, 2026-12-10: the target restarted during the base copy, and
+// the first error pgcopydb logged was pg_restore's failed reconnect. That
+// line has no [TARGET] prefix, so Upwell missed the lost connection and the
+// reason did not say the target had restarted. pg_restore only ever
+// connects to the target (pg_dump to the source). The reason names the step
+// too: on a small table the cut lands on the post-data restore.
+func TestRootCauseOfRestoreConnectionRefused(t *testing.T) {
+	for _, tc := range []struct{ line, side, step string }{
+		{`pg_restore: error: connection to server at "127.0.0.1", port 57016 failed: Connection refused`, "target", "while pg_restore was restoring the schema"},
+		{`pg_restore: error: could not execute query: server closed the connection unexpectedly`, "target", "while pg_restore was restoring the schema"},
+		{`pg_restore: error: could not execute query: FATAL:  terminating connection due to administrator command`, "target", "while pg_restore was restoring the schema"},
+		{`pg_dump: error: connection to server at "10.0.0.5", port 25060 failed: Connection refused`, "source", "while pg_dump was dumping the schema"},
+	} {
+		var c classes
+		for _, m := range []string{tc.line, "Terminating all processes in our process group"} {
+			c.lastError = m
+			c.note(m)
+		}
+		if c.connLost != tc.side {
+			t.Errorf("%q: lost connection side %q, want %q", tc.line, c.connLost, tc.side)
+		}
+		if got := c.rootCause(); !strings.Contains(got, "connection to the "+tc.side+" was closed") || !strings.Contains(got, tc.step) {
+			t.Errorf("%q: root cause %q", tc.line, got)
+		}
+	}
+}
+
+// Full suite, 2026-12-10: a server process on the target was killed 43 s
+// after the whole server had restarted. Upwell counted a checkpointer start
+// within a minute of the postmaster's as the server's own start and said
+// the server neither restarted nor reset its connections.
+func TestServerEventCrashSoonAfterRestart(t *testing.T) {
+	up := time.Date(2026, 12, 10, 16, 58, 6, 0, time.UTC)
+	att := up.Add(30 * time.Second)
+	reinit := up.Add(43 * time.Second)
+	if got := serverEvent(up, &reinit, att); got != "crash" {
+		t.Fatalf("crash 43 s after a restart judged %q", got)
+	}
+	// A restart during the attempt: the checkpointer starts with it.
+	up2 := att.Add(10 * time.Second)
+	ck := up2.Add(5 * time.Millisecond)
+	if got := serverEvent(up2, &ck, att); got != "restart" {
+		t.Fatalf("restart judged %q", got)
+	}
+	// Neither: both started before the attempt.
+	ck0 := up.Add(time.Millisecond)
+	if got := serverEvent(up, &ck0, att); got != "" {
+		t.Fatalf("no event judged %q", got)
+	}
+	if got := serverEvent(up, nil, att); got != "" {
+		t.Fatalf("no checkpointer row judged %q", got)
+	}
+}
+
+// Full suite, 2026-12-10: the target restarted while the engine ran its
+// VACUUM ANALYZE after a table's copy; the reason did not say so.
+func TestRootCauseOfVacuumConnectionLost(t *testing.T) {
+	var c classes
+	for _, m := range []string{
+		"[TARGET 14048] FATAL:  terminating connection due to administrator command",
+		"[Postgres] server closed the connection unexpectedly",
+		"[TARGET 0] connection pointer is NULL",
+		"[TARGET 0] SQL query: VACUUM ANALYZE public.orders",
+		"[TARGET 0] SQL params: ",
+		"Failed to vacuum table with oid 4524000, see above for details",
+		"Failed to COPY the data, see above for details",
+	} {
+		c.lastError = m
+		c.note(m)
+	}
+	if got := c.rootCause(); !strings.Contains(got, "connection to the target was closed") || !strings.Contains(got, "while running VACUUM ANALYZE on public.orders") {
+		t.Fatalf("root cause %q", got)
 	}
 }

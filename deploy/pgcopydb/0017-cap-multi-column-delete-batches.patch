@@ -1,0 +1,41 @@
+diff --git a/src/bin/pgcopydb/ld_transform.c b/src/bin/pgcopydb/ld_transform.c
+index 177828a..6c2a20a 100644
+--- a/src/bin/pgcopydb/ld_transform.c
++++ b/src/bin/pgcopydb/ld_transform.c
+@@ -1623,6 +1623,13 @@ appendValuesArray(LogicalMessageValuesArray *lastValuesArray,
+ }
+ 
+ 
++/*
++ * Upwell patch (upwell-17): the most rows one multi-column DELETE batch
++ * holds; see canCoalesceLogicalTransactionStatement.
++ */
++#define DELETE_MULTI_COLUMN_BATCH_MAX_ROWS 1000
++
++
+ /*
+  * coalesceLogicalTransactionStatement appends a new entry to an existing tuple
+  * array created during the last INSERT or DELETE statement in a logical
+@@ -1761,6 +1768,22 @@ canCoalesceLogicalTransactionStatement(LogicalTransaction *txn,
+ 			return false;
+ 		}
+ 
++		/*
++		 * Upwell patch (upwell-17): with two or more identity columns the
++		 * batch is WHERE (k1, k2) IN ((..), (..), ...), which the target's
++		 * parser turns into an OR nested as deep as the row count. Past
++		 * about 7,000 rows that exceeds the default max_stack_depth (2MB)
++		 * and the target refuses the statement ("stack depth limit
++		 * exceeded"), on every retry of the same transaction. A
++		 * single-column IN list becomes a flat array and keeps the
++		 * parameter limit.
++		 */
++		if (colCount > 1 &&
++			lastValuesArray->count + 1 > DELETE_MULTI_COLUMN_BATCH_MAX_ROWS)
++		{
++			return false;
++		}
++
+ 		/*
+ 		 * The multi-row DELETE uses WHERE (k1, k2) IN (($1,$2), ($3,$4)), which
+ 		 * does not handle NULLs (NULL = NULL is false in SQL).  For primary-key

@@ -49,9 +49,14 @@ func baseCopyWithLostTarget(t *testing.T, name string, cut func(t *testing.T, db
 	if !strings.Contains(d.LastError, "connection to the target was closed") {
 		t.Fatalf("the reason lacks the closed connection: %s", d.LastError)
 	}
-	// The cut can land on the COPY or on the index build that follows it on
-	// a small table; the reason must name the step either way.
-	if !strings.Contains(d.LastError, "while copying public.") && !strings.Contains(d.LastError, "while creating index ") {
+	// The cut can land on the COPY, on the index build or VACUUM ANALYZE
+	// that follow it on a small table, or on the post-data restore after a
+	// fast copy (D151); the reason must name the step either way.
+	step := false
+	for _, s := range []string{"while copying public.", "while creating index ", "while running VACUUM ANALYZE on public.", "while pg_restore was restoring the schema"} {
+		step = step || strings.Contains(d.LastError, s)
+	}
+	if !step {
 		t.Fatalf("the reason does not say what the engine was doing: %s", d.LastError)
 	}
 	// D81: the failed copy's slot is useless (a restart from zero creates a

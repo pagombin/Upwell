@@ -131,3 +131,33 @@ func TestEdgeNoReplicaIdentity(t *testing.T) {
 	}
 	e.cleanup(id, "Edge no identity")
 }
+
+// TestEdgeBulkDeleteCompositeKey: one transaction deletes 20 000 rows from a
+// table with a two-column primary key, and 20 000 from a keyless table with
+// REPLICA IDENTITY FULL. The engine batched such deletes into one
+// DELETE ... WHERE (k1, k2) IN ((..), (..), ...) of up to 32 767 rows, which
+// PostgreSQL parses into a nested OR as deep as the row count: past about
+// 7 000 rows the target refused it with "stack depth limit exceeded" at the
+// default max_stack_depth of 2MB, every resume failed on the same change, and
+// the database stopped for good (Anco, bluebarrydb, at the nightly prune).
+func TestEdgeBulkDeleteCompositeKey(t *testing.T) {
+	e := newEnv(t, "", orch.TestHooks{})
+	db := uniq("it_edge_bulkdel")
+	id := edgeMigration(t, e, "Edge bulk delete", db, `
+		CREATE TABLE pairs(a int, b int, v text, PRIMARY KEY (a, b));
+		INSERT INTO pairs SELECT g, g % 7, 'x' FROM generate_series(1, 30000) g;
+		CREATE TABLE full_ident(a int NOT NULL, b text NOT NULL);
+		ALTER TABLE full_ident REPLICA IDENTITY FULL;
+		INSERT INTO full_ident SELECT g, 'y' || g FROM generate_series(1, 30000) g;`)
+	exec1(t, srcConn, db, `BEGIN; DELETE FROM pairs WHERE a <= 20000; DELETE FROM full_ident WHERE a <= 20000; COMMIT;`)
+	e.waitFor(3*time.Minute, "the bulk delete applied", func() bool {
+		if s := e.db(id, db).State; s == orch.DFailed {
+			t.Fatalf("%s failed applying the bulk delete: %s", db, e.db(id, db).LastError)
+		}
+		return q(t, dstConn, db, `SELECT (SELECT count(*) FROM pairs) + (SELECT count(*) FROM full_ident)`) == "20000"
+	})
+	if v := outcome(t, e, id, db); v != "GO" {
+		t.Fatalf("verdict %s after a bulk delete", v)
+	}
+	e.cleanup(id, "Edge bulk delete")
+}

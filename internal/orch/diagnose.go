@@ -67,7 +67,7 @@ func (o *Orchestrator) failureReason(ctx context.Context, m Migration, d Databas
 		return c.connLostSummary(table) + ". Something between this droplet and the " + c.connLost + " (a proxy or load balancer, a failover or a restart) ended it; pgcopydb does not retry a table, so the copy must restart"
 	}
 	att := time.UnixMilli(started).UTC()
-	if reinit != nil && reinit.After(att) && reinit.Sub(up) > time.Minute {
+	if serverEvent(up, reinit, att) == "crash" {
 		into := reinit.Sub(att).Round(time.Minute)
 		if into < time.Minute {
 			into = reinit.Sub(att).Round(time.Second)
@@ -75,7 +75,7 @@ func (o *Orchestrator) failureReason(ctx context.Context, m Migration, d Databas
 		return fmt.Sprintf("%s. A server process on the %s crashed or was killed at about %s UTC, %s into this attempt, and PostgreSQL ended every connection to reinitialize (the server itself kept running, up since %s UTC). That is usually the out-of-memory killer or a crash; check the %s's PostgreSQL log for \"terminated by signal\" and its memory around that time before restarting the copy; fewer table and index jobs reduce the memory it needs",
 			c.connLostSummary(table), c.connLost, reinit.UTC().Format("2006-01-02 15:04:05"), into, up.UTC().Format("2006-01-02 15:04:05"), c.connLost)
 	}
-	if up.After(att) {
+	if serverEvent(up, reinit, att) == "restart" {
 		into := up.Sub(att).Round(time.Minute)
 		if into < time.Minute {
 			into = up.Sub(att).Round(time.Second)
@@ -85,4 +85,24 @@ func (o *Orchestrator) failureReason(ctx context.Context, m Migration, d Databas
 	}
 	return fmt.Sprintf("%s. The %s's PostgreSQL server did not restart and did not reset its connections (up since %s UTC), so this one connection was closed by something between this droplet and the %s, such as a proxy, a load balancer or a connection limit, or the server ended that one session. pgcopydb does not retry a table, so the copy must restart",
 		c.connLostSummary(table), c.connLost, up.UTC().Format("2006-01-02 15:04:05"), c.connLost)
+}
+
+// serverEvent tells from the server's start and its checkpointer's start
+// (see failureReason) what happened during an attempt that began at att:
+// "crash", "restart" or "".
+//
+// A whole-server restart during the attempt wins: the checkpointer starts
+// with the server then. Otherwise a checkpointer started after the attempt
+// began, under a server that was already up, can only be a reinitialization
+// after a server process crashed or was killed (D151: this used to also
+// need the two starts a minute apart, which missed a crash soon after a
+// restart).
+func serverEvent(up time.Time, reinit *time.Time, att time.Time) string {
+	if up.After(att) {
+		return "restart"
+	}
+	if reinit != nil && reinit.After(att) {
+		return "crash"
+	}
+	return ""
 }

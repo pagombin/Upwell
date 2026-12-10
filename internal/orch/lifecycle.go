@@ -1483,7 +1483,8 @@ func resetTargetDB(ctx context.Context, spec engine.DatabaseSpec, sel pgpack.Sel
 		dst.Close(ctx)
 		return fmt.Errorf("reading the target database's own grants: %w", err)
 	}
-	if !onlyOurs || len(lost) > 0 {
+	// D152: never drop defaultdb or the database the connection opens.
+	if !onlyOurs || len(lost) > 0 || !mayDropTargetDatabase(spec.Target, spec.TargetConn.DBName) {
 		cmd := map[string]string{"r": "TABLE", "p": "TABLE", "f": "FOREIGN TABLE", "v": "VIEW", "m": "MATERIALIZED VIEW", "S": "SEQUENCE"}
 		for _, kr := range dstRels {
 			k, r, _ := strings.Cut(kr, " ")
@@ -1512,6 +1513,9 @@ func resetTargetDB(ctx context.Context, spec engine.DatabaseSpec, sel pgpack.Sel
 		return err
 	}
 	defer maint.Close(ctx)
+	if !mayDropTargetDatabase(spec.Target, spec.TargetConn.DBName) { // checked above; never reached
+		return fmt.Errorf("refusing to drop target database %s", spec.Target)
+	}
 	if _, err := maint.Exec(ctx, `DROP DATABASE IF EXISTS `+pg.QuoteIdent(spec.Target)+` WITH (FORCE)`); err != nil {
 		return fmt.Errorf("dropping target database %s: %w", spec.Target, err)
 	}
@@ -1820,4 +1824,16 @@ func lockHolders(ctx context.Context, spec engine.DatabaseSpec, rel string) stri
 	h, _ := pg.QueryStrings(ctx, c, `SELECT 'pid '||a.pid||' ('||a.usename||', '||COALESCE(NULLIF(a.application_name,''),'no application name')||', '||a.state||', '||left(regexp_replace(a.query, '\s+', ' ', 'g'), 80)||')'
 		FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.relation = $1::regclass AND l.granted AND a.pid <> pg_backend_pid() LIMIT 5`, rel)
 	return strings.Join(h, "; ")
+}
+
+// mayDropTargetDatabase says whether a reset may drop the target database as
+// a whole (D152). Never the platform's own databases (defaultdb on
+// DigitalOcean, postgres, the templates, _dodb) nor the database the target
+// connection opens: those are reset object by object instead.
+func mayDropTargetDatabase(target, maint string) bool {
+	switch target {
+	case "defaultdb", "postgres", "template0", "template1", "_dodb":
+		return false
+	}
+	return target != maint
 }
